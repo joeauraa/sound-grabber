@@ -16,6 +16,7 @@ import os
 import re
 import shutil
 import tempfile
+import time
 import unicodedata
 from http.server import BaseHTTPRequestHandler
 from urllib.parse import quote, urlparse
@@ -341,8 +342,11 @@ def _score(candidate, meta):
     return score
 
 
-def _sc_search(query, limit=6):
-    """SoundCloud search through yt-dlp: full tracks, no login needed."""
+SEARCH_SOURCES = (("sc", "soundcloud"), ("yt", "youtube"))
+
+
+def _search(kind, query, limit=6):
+    """Search SoundCloud or YouTube through yt-dlp and return plain candidates."""
     opts = {
         "quiet": True,
         "no_warnings": True,
@@ -350,15 +354,32 @@ def _sc_search(query, limit=6):
         "cachedir": False,
         "socket_timeout": 15,
         "skip_download": True,
+        # One unplayable hit must not kill the whole search.
+        "ignoreerrors": True,
     }
+    if kind == "yt":
+        opts["extract_flat"] = "in_playlist"
     try:
         opts["impersonate"] = ImpersonateTarget.from_str("chrome")
     except Exception:
         pass
+    prefix = "scsearch" if kind == "sc" else "ytsearch"
     with _ydl(opts) as ydl:
-        info = ydl.extract_info("scsearch%d:%s" % (limit, query), download=False)
-    entries = (info or {}).get("entries") or []
-    return [e for e in entries if e and e.get("webpage_url")]
+        info = ydl.extract_info("%s%d:%s" % (prefix, limit, query), download=False)
+    found = []
+    for entry in (info or {}).get("entries") or []:
+        if not entry:
+            continue
+        link = entry.get("webpage_url") or entry.get("url") or ""
+        if not link.startswith("http"):
+            continue
+        found.append({
+            "url": link,
+            "title": entry.get("title") or "",
+            "duration": entry.get("duration") or 0,
+            "uploader": entry.get("uploader") or entry.get("channel") or "",
+        })
+    return found
 
 
 def fallback_grab(url):
@@ -375,30 +396,35 @@ def fallback_grab(url):
     if title:
         queries.append(title)
 
+    deadline = time.time() + 42
     tried = set()
     last_error = None
     for query in queries[:2]:
-        try:
-            candidates = _sc_search(query)
-        except Exception as exc:
-            last_error = exc
-            continue
-        candidates.sort(key=lambda c: _score(c, meta), reverse=True)
-        for candidate in candidates[:2]:
-            link = candidate["webpage_url"]
-            if link in tried or _score(candidate, meta) < 2:
-                continue
-            tried.add(link)
+        for kind, label in SEARCH_SOURCES:
+            if time.time() > deadline:
+                break
             try:
-                data, ext, info = _read_audio(link)
+                candidates = _search(kind, query)
             except Exception as exc:
                 last_error = exc
                 continue
-            if title and artist:
-                name = sanitize("%s - %s" % (artist, title))
-            else:
-                name = sanitize(title or artist)
-            return data, name + ext, MIME.get(ext, "application/octet-stream"), "soundcloud", meta
+            candidates.sort(key=lambda c: _score(c, meta), reverse=True)
+            for candidate in candidates[:2]:
+                link = candidate["url"]
+                if link in tried or _score(candidate, meta) < 2:
+                    continue
+                tried.add(link)
+                try:
+                    data, ext, info = _read_audio(link)
+                except Exception as exc:
+                    last_error = exc
+                    continue
+                if title and artist:
+                    name = sanitize("%s - %s" % (artist, title))
+                else:
+                    name = sanitize(title or artist)
+                return (data, name + ext, MIME.get(ext, "application/octet-stream"),
+                        label, meta)
     if last_error is not None and "drm" in str(last_error).lower():
         raise last_error
     raise FallbackError("اللينك محمي بـ DRM، وجربت أجيب الأغنية من مصدر تاني ومعرفتش.")
