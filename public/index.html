@@ -235,7 +235,15 @@
     bottom:auto;
     align-items:flex-start
   }
-  .profile-popup,.history-popup{top:48px;bottom:auto}
+  /* Keep only history in the top-right cluster; return the ID control to the bottom-right. */
+  .profile-widget{
+    position:fixed;
+    right:max(14px,env(safe-area-inset-right));
+    bottom:max(14px,env(safe-area-inset-bottom));
+    z-index:20
+  }
+  .profile-popup{top:auto;bottom:48px}
+  .history-popup{top:48px;bottom:auto}
   .history-popup{right:-46px;max-height:min(176px,calc(100vh - 80px))}
   .history-list{max-height:108px}
   @media(max-width:1200px){
