@@ -30,6 +30,7 @@ import tempfile
 import time
 import unicodedata
 from urllib.parse import quote, urlparse
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 import yt_dlp
@@ -305,6 +306,7 @@ def build_options(info):
             "label": "صوت - أعلى جودة" + (" (%d kbps)" % round(bitrate) if bitrate else ""),
             "ext": "m4a",
             "size": _fmt_size(_size(best_a)) if best_a else None,
+            "mb": round(_size(best_a) / 1e6, 1) if best_a and _size(best_a) else None,
         })
         if low_a and _size(low_a) and _size(best_a) and _size(low_a) < _size(best_a) * 0.8:
             audio.append({
@@ -312,9 +314,11 @@ def build_options(info):
                 "label": "صوت - حجم أصغر (%d kbps)" % round(low_a.get("abr") or low_a.get("tbr") or 0),
                 "ext": "m4a",
                 "size": _fmt_size(_size(low_a)),
+                "mb": round(_size(low_a) / 1e6, 1),
             })
         if ffmpeg_ok:
-            audio.append({"key": "a-mp3", "label": "صوت - MP3 192", "ext": "mp3", "size": None})
+            audio.append({"key": "a-mp3", "label": "صوت - MP3 192", "ext": "mp3",
+                          "size": None, "mb": None})
 
     video = []
     best_a_size = _size(best_a) if best_a else 0
@@ -326,11 +330,17 @@ def build_options(info):
         if not muxed and not ffmpeg_ok:
             continue
         size = _size(source) + (0 if muxed else best_a_size)
+        width = int(source.get("width") or 0)
+        if width and width < height:
+            label = "فيديو - %d×%d" % (width, height)
+        else:
+            label = "فيديو - %dp" % height
         video.append({
             "key": "v-%d" % height,
-            "label": "فيديو - %dp" % height,
+            "label": label,
             "ext": "mp4",
             "size": _fmt_size(size) if size else None,
+            "mb": round(size / 1e6, 1) if size else None,
         })
 
     return {
@@ -349,35 +359,58 @@ def build_options(info):
 RANGE_WINDOW = 10 * 1024 * 1024
 
 
-def _iter_ranged(url, headers):
-    """Read a remote stream in 10 MB range windows.
+def _open_ranged(url, headers, start=0):
+    """One HTTP range request on the source."""
+    head = dict(headers or {})
+    head.setdefault("User-Agent", UA)
+    head["Range"] = "bytes=%d-%d" % (start, start + RANGE_WINDOW - 1)
+    return urlopen(Request(url, headers=head), timeout=45)
+
+
+def _iter_response(resp, url, headers, start):
+    """Yield a response body, then keep going in 10 MB range windows.
 
     YouTube throttles a plain sequential GET of its CDN to a few tens of KB/s;
     asking for ranges at a time keeps the same download at tens of MB/s.
     """
-    base = dict(headers or {})
-    base.setdefault("User-Agent", UA)
-    start = 0
     while True:
-        head = dict(base)
-        head["Range"] = "bytes=%d-%d" % (start, start + RANGE_WINDOW - 1)
-        with urlopen(Request(url, headers=head), timeout=45) as resp:
-            partial = getattr(resp, "status", 200) == 206
-            got = 0
+        got = 0
+        try:
             while True:
                 data = resp.read(CHUNK)
                 if not data:
                     break
                 got += len(data)
                 yield data
+            partial = getattr(resp, "status", 200) == 206
+        finally:
+            try:
+                resp.close()
+            except Exception:
+                pass
         if not partial or got < RANGE_WINDOW:
             return
         start += got
+        resp = _open_ranged(url, headers, start)
 
 
-def _stream_url(url, headers):
-    for chunk in _iter_ranged(url, headers):
-        yield chunk
+def _open_stream(url, headers):
+    """Open the source now, so a refusal is an error instead of an empty file."""
+    base = dict(headers or {})
+    base.setdefault("User-Agent", UA)
+    try:
+        resp = _open_ranged(url, base, 0)
+    except HTTPError as exc:
+        raise RuntimeError("المصدر رفض الطلب (HTTP %s)" % exc.code)
+    except Exception as exc:
+        raise RuntimeError("مش قادر أوصل لمصدر الفيديو (%s)" % type(exc).__name__)
+    return _iter_response(resp, url, base, 0)
+
+
+def _iter_ranged(url, headers):
+    base = dict(headers or {})
+    base.setdefault("User-Agent", UA)
+    return _iter_response(_open_ranged(url, base, 0), url, base, 0)
 
 
 def _stream_file(path, cleanup=None):
@@ -460,7 +493,7 @@ def _grab_stream(info, mode, option):
                 ext = ".m4a"
             mime = MIME.get(ext, "audio/mp4")
             if _is_direct(audio) and not audio.get("fragments"):
-                return _stream_url(audio["url"], audio.get("http_headers")), base + ext, mime
+                return _open_stream(audio["url"], audio.get("http_headers")), base + ext, mime
             tmp = tempfile.mkdtemp(prefix="sg-", dir="/tmp")
             path = _materialize(info.get("_source_url"), audio, tmp, "a")
             return _stream_file(path, tmp), base + ext, mime
@@ -500,7 +533,7 @@ def _grab_stream(info, mode, option):
     muxed = _muxed_at(info, height) if height else None
     if muxed:
         if _is_direct(muxed) and not muxed.get("fragments"):
-            return (_stream_url(muxed["url"], muxed.get("http_headers")),
+            return (_open_stream(muxed["url"], muxed.get("http_headers")),
                     base + "-%dp.mp4" % height, "video/mp4")
         tmp = tempfile.mkdtemp(prefix="sg-", dir="/tmp")
         path = _materialize(info.get("_source_url"), muxed, tmp, "v")
@@ -514,7 +547,7 @@ def _grab_stream(info, mode, option):
             best = max(pool, key=lambda f: (1 if _is_direct(f) else 0,
                                             f.get("height") or 0, f.get("tbr") or 0))
             if _is_direct(best) and not best.get("fragments"):
-                return (_stream_url(best["url"], best.get("http_headers")),
+                return (_open_stream(best["url"], best.get("http_headers")),
                         base + ".mp4", "video/mp4")
             tmp = tempfile.mkdtemp(prefix="sg-", dir="/tmp")
             path = _materialize(info.get("_source_url"), best, tmp, "v")
