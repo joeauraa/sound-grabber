@@ -1,11 +1,12 @@
 [project]
 name = "sound-grabber"
-version = "0.1.0"
+version = "0.2.0"
 requires-python = ">=3.12"
 dependencies = [
   "yt-dlp>=2026.1.1",
   "curl_cffi==0.16.0",
+  "imageio-ffmpeg==0.6.0",
 ]
 
 [tool.vercel]
-entrypoint = "api.audio:handler"
+entrypoint = "api.audio:app"
