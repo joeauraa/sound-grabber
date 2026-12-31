@@ -135,6 +135,30 @@
   .bar i{display:block;height:100%;width:0;border-radius:999px;
          background:linear-gradient(90deg,var(--accent),#4f8dff);transition:width .25s}
   .foot{margin-top:16px;text-align:center;font-size:10.5px;color:#3f3f48;letter-spacing:.04em}
+  .profile-widget{position:fixed;right:max(14px,env(safe-area-inset-right));bottom:max(14px,env(safe-area-inset-bottom));z-index:20}
+  .profile-trigger{
+    width:38px;height:38px;display:grid;place-items:center;
+    border:1px solid var(--line-strong);border-radius:50%;
+    background:rgba(16,16,22,.88);color:var(--muted);
+    font:inherit;font-size:10px;font-weight:700;letter-spacing:.04em;
+    cursor:pointer;backdrop-filter:blur(12px);
+    transition:color .18s,border-color .18s,transform .12s,background .18s
+  }
+  .profile-trigger:hover,.profile-trigger[aria-expanded="true"]{
+    color:var(--text);border-color:rgba(141,123,255,.55);background:rgba(30,28,45,.94)
+  }
+  .profile-trigger:active{transform:scale(.96)}
+  .profile-popup{
+    position:absolute;right:0;bottom:48px;width:148px;padding:14px 16px;
+    border:1px solid var(--line-strong);border-radius:16px;
+    background:rgba(18,18,24,.94);box-shadow:0 18px 44px -20px #000;
+    backdrop-filter:blur(18px);text-align:center
+  }
+  .profile-popup[hidden]{display:none}
+  .profile-name{display:block;margin:0 0 11px;color:var(--text);font-size:12px;font-weight:600;letter-spacing:.02em}
+  .profile-link{display:flex;align-items:center;justify-content:center;gap:7px;color:var(--muted);font-size:12px;font-weight:500;text-decoration:none}
+  .profile-link:hover{color:var(--text)}
+  .profile-link svg{width:16px;height:16px;fill:currentColor;flex:none}
 </style>
 </head>
 <body>
@@ -181,6 +205,17 @@
     <div class="foot">Nothing is stored on the server.</div>
   </div>
 
+  <div class="profile-widget" id="profileWidget">
+    <button class="profile-trigger" id="profileTrigger" type="button" aria-label="Profile" aria-expanded="false" aria-controls="profilePopup">ID</button>
+    <div class="profile-popup" id="profilePopup" role="dialog" aria-label="GitHub profile" hidden>
+      <div class="profile-name">joeauraa</div>
+      <a class="profile-link" href="https://github.com/joeauraa" target="_blank" rel="noopener noreferrer">
+        <svg aria-hidden="true" viewBox="0 0 24 24" focusable="false"><path d="M12 .297a12 12 0 0 0-3.79 23.4c.6.11.82-.26.82-.58v-2.23c-3.34.73-4.04-1.42-4.04-1.42-.55-1.4-1.34-1.77-1.34-1.77-1.1-.75.08-.74.08-.74 1.21.09 1.85 1.24 1.85 1.24 1.08 1.85 2.82 1.32 3.5 1.01.11-.78.42-1.32.76-1.63-2.67-.3-5.47-1.33-5.47-5.92 0-1.31.47-2.38 1.24-3.22-.12-.3-.54-1.52.12-3.18 0 0 1.01-.32 3.3 1.23A11.48 11.48 0 0 1 12 6.1c1.02 0 2.05.14 3.01.4 2.29-1.55 3.3-1.23 3.3-1.23.66 1.66.24 2.89.12 3.18.77.84 1.23 1.9 1.23 3.22 0 4.6-2.8 5.62-5.48 5.92.43.37.81 1.1.81 2.22v3.29c0 .32.22.7.83.58A12 12 0 0 0 12 .297z"/></svg>
+        <span>joeauraa</span>
+      </a>
+    </div>
+  </div>
+
 <script>
 (function () {
   const $ = (id) => document.getElementById(id);
@@ -192,6 +227,7 @@
   const goAudio = $('goAudio'), goVideo = $('goVideo');
   const status = $('s'), bar = $('bar'), bari = $('bari');
   const meta = $('meta'), thumbImg = $('thumbImg'), titleEl = $('title'), subEl = $('sub');
+  const profileWidget = $('profileWidget'), profileTrigger = $('profileTrigger'), profilePopup = $('profilePopup');
 
   const state = {
     tab: 'audio',
@@ -412,6 +448,22 @@
 
   goAudio.addEventListener('click', () => download('audio'));
   goVideo.addEventListener('click', () => download('video'));
+
+  function closeProfile() {
+    profilePopup.hidden = true;
+    profileTrigger.setAttribute('aria-expanded', 'false');
+  }
+  profileTrigger.addEventListener('click', () => {
+    const open = profilePopup.hidden;
+    profilePopup.hidden = !open;
+    profileTrigger.setAttribute('aria-expanded', String(open));
+  });
+  document.addEventListener('click', (event) => {
+    if (!profileWidget.contains(event.target)) closeProfile();
+  });
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape') closeProfile();
+  });
 
   render();
 })();
