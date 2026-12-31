@@ -5,6 +5,10 @@ POST /api/audio  {"url": "https://..."}  ->  audio file download.
 Pulls the audio-only stream yt-dlp finds (TikTok serves a plain m4a, YouTube
 serves m4a/webm), so no ffmpeg transcode is needed: the file is renamed from the
 video's own metadata and streamed back.
+
+DRM protected services (Spotify, Apple Music, Tidal, Deezer, Amazon Music,
+Anghami) refuse by design: for those links the track is identified from the
+link itself and the same song is downloaded from SoundCloud instead.
 """
 
 import json
@@ -14,6 +18,8 @@ import shutil
 import tempfile
 import unicodedata
 from http.server import BaseHTTPRequestHandler
+from urllib.parse import quote, urlparse
+from urllib.request import Request, urlopen
 
 import yt_dlp
 from yt_dlp.networking.impersonate import ImpersonateTarget
@@ -37,6 +43,23 @@ NOISE = re.compile(
     r"hd|hq|mv|m/v|4k|8k|explicit|clean|performance)[^\)\]]*?)[\)\]]",
     re.I,
 )
+
+# Services that only serve DRM protected audio: yt-dlp cannot and will not grab them.
+DRM_HOSTS = (
+    "spotify.com",
+    "music.apple.com",
+    "itunes.apple.com",
+    "tidal.com",
+    "deezer.com",
+    "anghami.com",
+    "qobuz.com",
+    "beatport.com",
+    "pandora.com",
+)
+SPOTIFY_TRACK = re.compile(r"track[/:]([A-Za-z0-9]{22})")
+JSON_STR = r'((?:[^"\\]|\\.)*)'
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
 
 
 def sanitize(name):
@@ -75,8 +98,10 @@ def build_name(info):
 def friendly_error(exc):
     msg = str(exc) or exc.__class__.__name__
     low = msg.lower()
+    if "drm" in low:
+        return "اللينك محمي بـ DRM، وجربت أجيب الأغنية من مصدر تاني ومعرفتش."
     if "unsupported url" in low:
-        return "اللينك مش مدعوم. حط لينك تيك توك أو يوتيوب."
+        return "اللينك مش مدعوم. حط لينك تيك توك أو يوتيوب أو أغنية."
     if "private" in low:
         return "الفيديو ده خاص، مش هينفع أنزله."
     if "too big" in low:
@@ -88,6 +113,18 @@ def friendly_error(exc):
     if "timed out" in low or "timeout" in low:
         return "التنزيل خد وقت أطول من المسموح."
     return "حصل خطأ أثناء التنزيل: %s" % msg[:280]
+
+
+def _ydl(opts):
+    """Build a YoutubeDL, dropping browser impersonation when it is unavailable."""
+    try:
+        return yt_dlp.YoutubeDL(opts)
+    except Exception:
+        if "impersonate" not in opts:
+            raise
+        opts = dict(opts)
+        opts.pop("impersonate", None)
+        return yt_dlp.YoutubeDL(opts)
 
 
 def _download(url, fmt):
@@ -108,7 +145,7 @@ def _download(url, fmt):
     except Exception:
         pass
 
-    with yt_dlp.YoutubeDL(opts) as ydl:
+    with _ydl(opts) as ydl:
         info = ydl.extract_info(url, download=True)
         if info.get("entries"):
             info = list(info["entries"])[0]
@@ -132,9 +169,9 @@ def _download(url, fmt):
     return path, info
 
 
-def grab(url):
-    """Download the audio for url. Returns (bytes, filename, mimetype)."""
-    path, info = _download(url, "bestaudio[ext=m4a]/bestaudio/best")
+def _read_audio(url, fmt="bestaudio[ext=m4a]/bestaudio/best"):
+    """Download and return (bytes, extension, info), enforcing the size cap."""
+    path, info = _download(url, fmt)
     try:
         if os.path.getsize(path) > MAX_AUDIO_BYTES:
             # Too heavy for the response limit: take the lightest audio stream.
@@ -143,13 +180,241 @@ def grab(url):
         size = os.path.getsize(path)
         if size > MAX_AUDIO_BYTES:
             raise RuntimeError("file too big for this server: %.1f MB" % (size / 1e6))
-        name = build_name(info)
         ext = os.path.splitext(path)[1].lower()
         with open(path, "rb") as fh:
             data = fh.read()
-        return data, name + ext, MIME.get(ext, "application/octet-stream")
+        return data, ext, info
     finally:
         shutil.rmtree(os.path.dirname(path), ignore_errors=True)
+
+
+# ------------------------------------------------------- DRM fallback sources
+
+class FallbackError(Exception):
+    """The link is DRM protected and no other source had the track."""
+
+
+def is_drm_url(url):
+    try:
+        host = (urlparse(url).hostname or "").lower()
+    except Exception:
+        return False
+    if not host:
+        return False
+    if host.startswith("music.amazon."):
+        return True
+    return any(host == h or host.endswith("." + h) for h in DRM_HOSTS)
+
+
+def _http_get(url, timeout=15):
+    req = Request(url, headers={"User-Agent": UA, "Accept-Language": "en-US,en;q=0.9"})
+    with urlopen(req, timeout=timeout) as resp:
+        charset = resp.headers.get_content_charset() or "utf-8"
+        return resp.read().decode(charset, "replace")
+
+
+def _spotify_meta(url):
+    """Title, artist and duration straight from the public embed page."""
+    meta = {"title": "", "artist": "", "duration": 0}
+    match = SPOTIFY_TRACK.search(url)
+    if not match:
+        return meta
+    try:
+        page = _http_get("https://open.spotify.com/embed/track/%s" % match.group(1))
+    except Exception:
+        page = ""
+    if page:
+        pair = re.search(
+            r'"title":"%s","artists":\[\{"name":"%s"' % (JSON_STR, JSON_STR), page, re.S
+        )
+        if pair:
+            try:
+                meta["title"] = json.loads('"%s"' % pair.group(1))
+                meta["artist"] = json.loads('"%s"' % pair.group(2))
+            except Exception:
+                meta["title"], meta["artist"] = pair.group(1), pair.group(2)
+        dur = re.search(r'"duration":(\d{3,8})', page)
+        if dur:
+            meta["duration"] = int(dur.group(1)) / 1000.0
+    if not meta["title"]:
+        try:
+            data = json.loads(_http_get("https://open.spotify.com/oembed?url=" + quote(url, safe="")))
+            meta["title"] = (data.get("title") or "").strip()
+        except Exception:
+            pass
+    return meta
+
+
+def _clean_artist(artist):
+    """Trim the service name a page title carries: 'Queen - Apple Music' -> 'Queen'."""
+    artist = re.split(r"\s+[-\u2013\u2014]\s+", artist or "")[0]
+    artist = re.sub(r"\s+on\s+Apple\s+Music$", "", artist, flags=re.I)
+    return artist.strip()
+
+
+def _generic_meta(url):
+    """Best effort title/artist from any other DRM service's page title."""
+    meta = {"title": "", "artist": "", "duration": 0}
+    try:
+        page = _http_get(url)
+    except Exception:
+        return meta
+    match = re.search(r"<title[^>]*>(.*?)</title>", page, re.S | re.I)
+    if not match:
+        return meta
+    raw = re.sub(r"<[^>]+>", " ", match.group(1))
+    raw = raw.replace("&amp;", "&").replace("&#39;", "'").replace("&quot;", '"')
+    raw = re.sub(r"\s+", " ", raw).strip().lstrip("\u200e\u200f")
+    head = re.split(r"\s+\|\s+", raw)[0].strip()
+    by = re.search(
+        r"^(.*?)\s+-\s+(?:Song|Album|Single)(?:\s+with\s+Lyrics)?\s+by\s+(.+)$", head, re.I
+    )
+    if by:
+        meta["title"] = by.group(1).strip()
+        meta["artist"] = _clean_artist(by.group(2))
+        return meta
+    parts = re.split(r"\s+[-\u2013\u2014]\s+", head, maxsplit=1)
+    meta["title"] = parts[0].strip()
+    if len(parts) > 1:
+        meta["artist"] = _clean_artist(parts[1])
+    return meta
+
+
+def resolve_track(url):
+    host = (urlparse(url).hostname or "").lower()
+    if "spotify.com" in host:
+        meta = _spotify_meta(url)
+        if meta["title"]:
+            return meta
+    return _generic_meta(url)
+
+
+def _norm(text):
+    text = unicodedata.normalize("NFKC", text or "").lower()
+    text = re.sub(r"[\u064b-\u0652]", "", text)
+    text = re.sub(r"[^\w\u0600-\u06ff]+", " ", text)
+    return " ".join(text.split())
+
+
+NOISE_WORDS = ("cover", "remix", "karaoke", "instrumental", "slowed", "reverb",
+               "nightcore", "sped up", "8d audio", "reaction")
+
+
+def _score(candidate, meta):
+    title = _norm(meta.get("title"))
+    artist = _norm(meta.get("artist"))
+    cand_title = _norm(candidate.get("title"))
+    cand_user = _norm(candidate.get("uploader"))
+    score = 0.0
+    if title:
+        if title in cand_title:
+            score += 6
+        else:
+            words = [w for w in title.split() if len(w) > 2]
+            if words:
+                hits = sum(1 for w in words if w in cand_title)
+                score += 6.0 * hits / len(words)
+    if artist:
+        if artist in cand_title or artist in cand_user:
+            score += 4
+        else:
+            words = [w for w in artist.split() if len(w) > 2]
+            if words:
+                hits = sum(1 for w in words if w in cand_title or w in cand_user)
+                score += 4.0 * hits / len(words)
+    duration = candidate.get("duration") or 0
+    target = meta.get("duration") or 0
+    # A short clip or preview is not the song when the real track is long.
+    if duration and duration < 45 and (not target or target > 90):
+        score -= 3
+    if duration and target:
+        diff = abs(duration - target)
+        if diff <= 6:
+            score += 3
+        elif diff <= 20:
+            score += 1.5
+        elif diff > 90:
+            score -= 2.5
+    for word in NOISE_WORDS:
+        if word in cand_title and word not in title:
+            score -= 2
+    return score
+
+
+def _sc_search(query, limit=6):
+    """SoundCloud search through yt-dlp: full tracks, no login needed."""
+    opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "cachedir": False,
+        "socket_timeout": 15,
+        "skip_download": True,
+    }
+    try:
+        opts["impersonate"] = ImpersonateTarget.from_str("chrome")
+    except Exception:
+        pass
+    with _ydl(opts) as ydl:
+        info = ydl.extract_info("scsearch%d:%s" % (limit, query), download=False)
+    entries = (info or {}).get("entries") or []
+    return [e for e in entries if e and e.get("webpage_url")]
+
+
+def fallback_grab(url):
+    """Identify the DRM protected track and download it from another source."""
+    meta = resolve_track(url)
+    title = (meta.get("title") or "").strip()
+    artist = (meta.get("artist") or "").strip()
+    if not title and not artist:
+        raise FallbackError("اللينك محمي بـ DRM، ومعرفتش أطلع منه اسم الأغنية.")
+
+    queries = []
+    if title and artist:
+        queries.append("%s %s" % (artist, title))
+    if title:
+        queries.append(title)
+
+    tried = set()
+    last_error = None
+    for query in queries[:2]:
+        try:
+            candidates = _sc_search(query)
+        except Exception as exc:
+            last_error = exc
+            continue
+        candidates.sort(key=lambda c: _score(c, meta), reverse=True)
+        for candidate in candidates[:2]:
+            link = candidate["webpage_url"]
+            if link in tried or _score(candidate, meta) < 2:
+                continue
+            tried.add(link)
+            try:
+                data, ext, info = _read_audio(link)
+            except Exception as exc:
+                last_error = exc
+                continue
+            if title and artist:
+                name = sanitize("%s - %s" % (artist, title))
+            else:
+                name = sanitize(title or artist)
+            return data, name + ext, MIME.get(ext, "application/octet-stream"), "soundcloud", meta
+    if last_error is not None and "drm" in str(last_error).lower():
+        raise last_error
+    raise FallbackError("اللينك محمي بـ DRM، وجربت أجيب الأغنية من مصدر تاني ومعرفتش.")
+
+
+def grab(url):
+    """Download the audio for url. Returns (bytes, filename, mimetype, source, meta)."""
+    if is_drm_url(url):
+        return fallback_grab(url)
+    try:
+        data, ext, info = _read_audio(url)
+    except Exception as exc:
+        if "drm" in str(exc).lower():
+            return fallback_grab(url)
+        raise
+    return data, build_name(info) + ext, MIME.get(ext, "application/octet-stream"), "", info
 
 
 class handler(BaseHTTPRequestHandler):
@@ -188,13 +453,19 @@ class handler(BaseHTTPRequestHandler):
             return self._error(400, "حط لينك كامل يبدأ بـ http")
 
         try:
-            data, filename, mime = grab(url)
+            data, filename, mime, source, meta = grab(url)
+        except FallbackError as exc:
+            return self._error(400, str(exc))
         except Exception as exc:
             return self._error(400, friendly_error(exc))
 
         ascii_name = re.sub(r"[^A-Za-z0-9._-]+", "_", filename) or "audio.m4a"
-        from urllib.parse import quote
-        self._send(200, data, mime, {
+        extra = {
             "Content-Disposition": "attachment; filename=\"%s\"; filename*=UTF-8''%s"
                                    % (ascii_name, quote(filename)),
-        })
+        }
+        if source:
+            extra["X-Sound-Fallback"] = source
+            extra["X-Sound-Title"] = quote(meta.get("title") or "")
+            extra["X-Sound-Artist"] = quote(meta.get("artist") or "")
+        self._send(200, data, mime, extra)
