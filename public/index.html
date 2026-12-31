@@ -174,6 +174,27 @@
   .profile-link:hover{color:#fff}
   .profile-link svg{position:static;transform:none;width:27px;height:27px;padding:6px;border:1px solid rgba(255,255,255,.09);border-radius:9px;background:rgba(255,255,255,.055);fill:#c9c6df;flex:none}
   .profile-name{display:block;margin:0;color:var(--text);font-family:"Space Grotesk",-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;font-size:12px;font-weight:600;line-height:1.2;letter-spacing:.07em}
+
+  /* device-only download history in the profile corner card */
+  .profile-popup{
+    width:min(320px,calc(100vw - 28px));max-height:min(430px,calc(100vh - 88px));
+    display:flex;flex-direction:column;gap:12px;padding:14px;overflow:hidden
+  }
+  .history-section{min-height:0;border-top:1px solid rgba(255,255,255,.09);padding-top:11px}
+  .history-heading{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:9px}
+  .history-heading span{font-size:10px;font-weight:600;letter-spacing:.11em;text-transform:uppercase;color:var(--dim)}
+  .history-clear{border:0;background:transparent;color:var(--muted);font:inherit;font-size:10px;font-weight:600;padding:5px 2px;cursor:pointer}
+  .history-clear:hover:not(:disabled){color:var(--text)}
+  .history-clear:disabled{opacity:.35;cursor:default}
+  .history-list{display:grid;gap:7px;max-height:245px;overflow-y:auto;padding-right:2px;scrollbar-width:thin;scrollbar-color:rgba(255,255,255,.18) transparent}
+  .history-empty{margin:0;padding:12px 10px;border:1px solid var(--line);border-radius:11px;color:var(--dim);font-size:11px;text-align:center}
+  .history-item{min-width:0;padding:9px 10px;border:1px solid rgba(255,255,255,.075);border-radius:12px;background:rgba(255,255,255,.035)}
+  .history-title{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text);font-size:11px;font-weight:600;line-height:1.4}
+  .history-details{display:flex;flex-wrap:wrap;align-items:center;gap:5px 8px;margin-top:5px;color:var(--dim);font-size:9px;line-height:1.4}
+  .history-kind{color:#b5aaff;font-size:9px;font-weight:700;letter-spacing:.05em}
+  .history-date{margin-left:auto;color:#777783}
+  @media(max-width:380px){.profile-popup{width:min(300px,calc(100vw - 28px))}.history-list{max-height:210px}}
+
 </style>
 </head>
 <body>
@@ -222,11 +243,15 @@
 
   <div class="profile-widget" id="profileWidget">
     <button class="profile-trigger" id="profileTrigger" type="button" aria-label="Profile" aria-expanded="false" aria-controls="profilePopup">ID</button>
-    <div class="profile-popup" id="profilePopup" role="dialog" aria-label="GitHub profile" hidden>
+    <div class="profile-popup" id="profilePopup" role="dialog" aria-label="Profile and download history" hidden>
       <a class="profile-link" href="https://github.com/joeauraa" target="_blank" rel="noopener noreferrer">
         <svg aria-hidden="true" viewBox="0 0 24 24" focusable="false"><path d="M12 .297a12 12 0 0 0-3.79 23.4c.6.11.82-.26.82-.58v-2.23c-3.34.73-4.04-1.42-4.04-1.42-.55-1.4-1.34-1.77-1.34-1.77-1.1-.75.08-.74.08-.74 1.21.09 1.85 1.24 1.85 1.24 1.08 1.85 2.82 1.32 3.5 1.01.11-.78.42-1.32.76-1.63-2.67-.3-5.47-1.33-5.47-5.92 0-1.31.47-2.38 1.24-3.22-.12-.3-.54-1.52.12-3.18 0 0 1.01-.32 3.3 1.23A11.48 11.48 0 0 1 12 6.1c1.02 0 2.05.14 3.01.4 2.29-1.55 3.3-1.23 3.3-1.23.66 1.66.24 2.89.12 3.18.77.84 1.23 1.9 1.23 3.22 0 4.6-2.8 5.62-5.48 5.92.43.37.81 1.1.81 2.22v3.29c0 .32.22.7.83.58A12 12 0 0 0 12 .297z"/></svg>
         <span class="profile-name">JOEAURAA</span>
       </a>
+      <section class="history-section" aria-label="Download history">
+        <div class="history-heading"><span>Download history</span><button class="history-clear" id="clearDownloadHistory" type="button">Clear</button></div>
+        <div class="history-list" id="downloadHistoryList" aria-live="polite"></div>
+      </section>
     </div>
   </div>
 
@@ -242,6 +267,71 @@
   const status = $('s'), bar = $('bar'), bari = $('bari');
   const meta = $('meta'), thumbImg = $('thumbImg'), titleEl = $('title'), subEl = $('sub');
   const profileWidget = $('profileWidget'), profileTrigger = $('profileTrigger'), profilePopup = $('profilePopup');
+  const historyList = $('downloadHistoryList'), clearHistory = $('clearDownloadHistory');
+  const historyKey = 'snag_download_history_v1';
+
+  function readHistory() {
+    try {
+      const entries = JSON.parse(localStorage.getItem(historyKey) || '[]');
+      return Array.isArray(entries) ? entries : [];
+    } catch (_) { return []; }
+  }
+  function renderHistory() {
+    const entries = readHistory();
+    historyList.replaceChildren();
+    clearHistory.disabled = entries.length === 0;
+    if (!entries.length) {
+      const empty = document.createElement('p');
+      empty.className = 'history-empty';
+      empty.textContent = 'No downloads yet';
+      historyList.appendChild(empty);
+      return;
+    }
+    for (const entry of entries) {
+      const item = document.createElement('article');
+      item.className = 'history-item';
+      const title = document.createElement('strong');
+      title.className = 'history-title';
+      title.textContent = String(entry.title || 'Download');
+      const details = document.createElement('div');
+      details.className = 'history-details';
+      const kind = document.createElement('span');
+      kind.className = 'history-kind';
+      kind.textContent = String(entry.mode || '').toUpperCase();
+      details.appendChild(kind);
+      if (entry.mode === 'video' && entry.quality) {
+        const quality = document.createElement('span');
+        quality.textContent = String(entry.quality);
+        details.appendChild(quality);
+      }
+      const size = document.createElement('span');
+      size.textContent = Number(entry.size || 0) >= 1048576
+        ? (Number(entry.size) / 1048576).toFixed(1) + ' MB'
+        : Math.max(1, Math.round(Number(entry.size || 0) / 1024)) + ' KB';
+      details.appendChild(size);
+      const when = document.createElement('time');
+      when.className = 'history-date';
+      when.dateTime = String(entry.downloadedAt || '');
+      const date = new Date(entry.downloadedAt);
+      when.textContent = Number.isNaN(date.getTime()) ? '' : date.toLocaleString();
+      details.appendChild(when);
+      item.append(title, details);
+      historyList.appendChild(item);
+    }
+  }
+  function storeDownload(entry) {
+    try {
+      const entries = readHistory();
+      entries.unshift(entry);
+      localStorage.setItem(historyKey, JSON.stringify(entries));
+      renderHistory();
+      return true;
+    } catch (_) { return false; }
+  }
+  clearHistory.addEventListener('click', () => {
+    try { localStorage.removeItem(historyKey); } catch (_) {}
+    renderHistory();
+  });
 
   const state = {
     tab: 'audio',
@@ -447,8 +537,16 @@
       document.body.appendChild(a);
       a.click();
       a.remove();
+      const downloadTitle = (state.data && state.data.title || '').trim() || name;
+      const saved = storeDownload({
+        title: downloadTitle,
+        mode: mode,
+        quality: mode === 'video' && state.height ? String(state.height) + 'p' : '',
+        size: blob.size,
+        downloadedAt: new Date().toISOString()
+      });
       setTimeout(() => URL.revokeObjectURL(a.href), 60000);
-      setStatus('Done · ' + (blob.size / 1048576).toFixed(1) + ' MB', 'ok');
+      setStatus(saved ? 'Done · ' + (blob.size / 1048576).toFixed(1) + ' MB' : 'Downloaded, but history could not be saved on this device.', saved ? 'ok' : 'err');
     } catch (err) {
       setStatus(friendlyError(err), 'err');
     } finally {
@@ -479,6 +577,7 @@
     if (event.key === 'Escape') closeProfile();
   });
 
+  renderHistory();
   render();
 })();
 </script>
