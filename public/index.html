@@ -101,8 +101,9 @@
     display:flex;flex-direction:column;align-items:center;gap:2px;
     transition:background .16s,border-color .16s,color .16s;
   }
-  .chip b{font-size:13.5px;font-weight:700;line-height:1.2}
-  .chip i{font-size:10px;font-style:normal;color:var(--dim);line-height:1.2}
+  .chip b{font-size:13.5px;font-weight:700;line-height:1.2;direction:ltr;unicode-bidi:isolate}
+  .chip i{font-size:10px;font-style:normal;color:var(--dim);line-height:1.2;
+          direction:ltr;unicode-bidi:isolate}
   .chip.on{background:#fff;border-color:#fff;color:#08080a}
   .chip.on i{color:rgba(8,8,10,.55)}
   .chip:disabled{opacity:.35;cursor:default}
