@@ -324,12 +324,14 @@ def build_options(info):
     best_a_size = _size(best_a) if best_a else 0
     for height in _heights(info)[:8]:
         muxed = _muxed_at(info, height)
-        source = muxed or _best_video_at(info, height)
+        silent = _best_video_at(info, height)
+        source = muxed or silent
         if not source:
             continue
         if not muxed and not ffmpeg_ok:
             continue
         size = _size(source) + (0 if muxed else best_a_size)
+        silent_size = _size(silent) if silent else 0
         width = int(source.get("width") or 0)
         if width and width < height:
             label = "فيديو - %d×%d" % (width, height)
@@ -341,6 +343,11 @@ def build_options(info):
             "ext": "mp4",
             "size": _fmt_size(size) if size else None,
             "mb": round(size / 1e6, 1) if size else None,
+            # a copy without sound needs a video-only stream to take, or
+            # ffmpeg to strip the audio track out of a muxed one
+            "mute": bool(silent) or (ffmpeg_ok and bool(muxed)),
+            "size_mute": _fmt_size(silent_size) if silent_size else None,
+            "mb_mute": round(silent_size / 1e6, 1) if silent_size else None,
         })
 
     return {
@@ -501,10 +508,16 @@ def _run_ffmpeg(args, timeout=45):
         raise RuntimeError("ffmpeg failed: %s" % (proc.stderr or b"")[:200])
 
 
-def _grab_stream(info, mode, option):
+def _grab_stream(info, mode, option, mute=False):
     """Return (generator, filename, mimetype). Raises on anything impossible."""
     ffmpeg_ok = bool(_ffmpeg())
     base = build_name(info)
+    if mode == "video" and mute:
+        height = 0
+        match = re.match(r"v-(\d+)", option or "")
+        if match:
+            height = int(match.group(1))
+        return _grab_silent_video(info, base, height, ffmpeg_ok)
 
     if mode == "audio":
         audio = _best_audio(info) if option != "a-low" else _worst_audio(info)
@@ -593,6 +606,41 @@ def _grab_stream(info, mode, option):
     _run_ffmpeg(args)
     mime = MIME.get(ext, "video/mp4")
     return _stream_file(out, tmp), base + "-%dp%s" % (height, ext), mime
+
+
+def _grab_silent_video(info, base, height, ffmpeg_ok):
+    """The same quality with no sound at all.
+
+    A video-only stream is already silent, so it is sent as it is, with no
+    ffmpeg in the path. When the site only serves a muxed stream at that
+    height, its audio track is stripped with a stream copy, so nothing is
+    re-encoded.
+    """
+    video = _best_video_at(info, height) if height else None
+    if video:
+        ext = "." + (video.get("ext") or "mp4")
+        mime = MIME.get(ext, "video/mp4")
+        tag = ("%dp" % height if height else "video") + "-بدون-صوت"
+        if _is_direct(video) and not video.get("fragments"):
+            return _serve_direct(video, info, base + "-" + tag, ext, mime)
+        tmp = tempfile.mkdtemp(prefix="sg-", dir="/tmp")
+        path = _materialize(info.get("_source_url"), video, tmp, "v")
+        real = os.path.splitext(path)[1].lower() or ext
+        return _stream_file(path, tmp), base + "-" + tag + real, MIME.get(real, mime)
+
+    muxed = _muxed_at(info, height) if height else None
+    if muxed and ffmpeg_ok:
+        tmp = tempfile.mkdtemp(prefix="sg-", dir="/tmp")
+        try:
+            src = _materialize(info.get("_source_url"), muxed, tmp, "src")
+            out = os.path.join(tmp, "out.mp4")
+            _run_ffmpeg(["-i", src, "-an", "-c:v", "copy", "-movflags", "+faststart", out])
+        except Exception:
+            shutil.rmtree(tmp, ignore_errors=True)
+            raise RuntimeError("مش قادر أشيل الصوت من الفيديو ده، جرب بالصوت")
+        return _stream_file(out, tmp), base + "-%dp-بدون-صوت.mp4" % height, "video/mp4"
+
+    raise RuntimeError("الجودة دي ملهاش نسخة من غير صوت")
 
 
 # ------------------------------------------------------- DRM fallback sources
@@ -934,6 +982,7 @@ def app(environ, start_response):
     if mode not in ("audio", "video"):
         mode = "audio"
     option = str(payload.get("option") or "").strip()
+    mute = bool(payload.get("mute")) and mode == "video"
 
     if action == "formats":
         try:
@@ -951,13 +1000,14 @@ def app(environ, start_response):
         info, fell_back = source_info(url, mode)
         if not option:
             option = "a-high" if mode == "audio" else ("v-%d" % _heights(info)[0] if _heights(info) else "")
-        stream, filename, mime = _grab_stream(info, mode, option)
+        stream, filename, mime = _grab_stream(info, mode, option, mute)
     except FallbackError as exc:
         return _json_response(start_response, 400, {"error": str(exc)})
     except Exception as exc:
         return _json_response(start_response, 400, {"error": friendly_error(exc)})
 
-    ascii_name = re.sub(r"[^A-Za-z0-9._-]+", "_", filename) or "media"
+    ascii_name = re.sub(r"[^A-Za-z0-9._-]+", "_", filename)
+    ascii_name = re.sub(r"_{2,}", "_", ascii_name).strip("_") or "media"
     headers = [
         ("Content-Type", mime),
         ("Content-Disposition", "attachment; filename=\"%s\"; filename*=UTF-8''%s"
