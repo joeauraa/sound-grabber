@@ -79,7 +79,7 @@
 
     <div class="card">
       <form id="f" autocomplete="off">
-        <label for="u">حط لينك تيك توك أو يوتيوب</label>
+        <label for="u">حط لينك الأغنية أو الفيديو</label>
         <div class="row">
           <input id="u" type="url" inputmode="url" placeholder="https://www.tiktok.com/@user/video/..." required>
           <button id="b" type="submit">نزّل الصوت</button>
@@ -89,7 +89,8 @@
       <div class="hint">
         <b>إزاي بيشتغل:</b> السيرفر بيقرأ بيانات الفيديو، بياخد اسم الأغنية والفنان منها،
         وبيجيب ملف صوت نضيف من غير فيديو.<br>
-        <b>بيدعم:</b> TikTok، YouTube، وكل اللينكات القصيرة بتاعتهم.
+        <b>بيدعم:</b> TikTok، YouTube، SoundCloud.<br>
+        <b>ولو اللينك محمي</b> (زي سبوتيفاي أو أبل ميوزيك) بجيب نفس الأغنية من مصدر تاني وأنزلها.
       </div>
     </div>
     <div class="foot">ملف مؤقت — بيتحذف من السيرفر بعد ما ينزل عندك</div>
@@ -123,6 +124,7 @@
         try { const j = await res.json(); if (j && j.error) msg = j.error; } catch (_) {}
         throw new Error(msg);
       }
+      const via = res.headers.get('X-Sound-Fallback') || '';
       const cd = res.headers.get('Content-Disposition') || '';
       let name = 'audio';
       const m = /filename\*=UTF-8''([^;]+)/i.exec(cd);
@@ -136,7 +138,7 @@
       a.click();
       a.remove();
       setTimeout(() => URL.revokeObjectURL(a.href), 60000);
-      setStatus('تم ✓ ' + name, 'ok');
+      setStatus(via ? 'اللينك كان محمي، جبتها من مصدر تاني ✓ ' + name : 'تم ✓ ' + name, 'ok');
     } catch (err) {
       setStatus(err.message || 'حصل خطأ', 'err');
     } finally {
