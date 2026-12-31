@@ -358,6 +358,7 @@ def build_options(info):
         "audio": audio,
         "video": video,
         "ffmpeg": ffmpeg_ok,
+        "source": info.get("_source") or "",
     }
 
 
@@ -661,6 +662,26 @@ def is_drm_url(url):
     return any(host == h or host.endswith("." + h) for h in DRM_HOSTS)
 
 
+YOUTUBE_HOSTS = ("youtube.com", "youtu.be", "youtube-nocookie.com")
+BLOCKED = ("sign in to confirm", "not a bot", "login_required", "please sign in",
+           "use --cookies", "cookies for the authentication")
+
+
+def is_youtube(url):
+    try:
+        host = (urlparse(url).hostname or "").lower()
+    except Exception:
+        return False
+    if not host:
+        return False
+    return any(host == h or host.endswith("." + h) for h in YOUTUBE_HOSTS)
+
+
+def _blocked(exc):
+    low = str(exc).lower()
+    return any(marker in low for marker in BLOCKED)
+
+
 def _http_get(url, timeout=15):
     req = Request(url, headers={"User-Agent": UA, "Accept-Language": "en-US,en;q=0.9"})
     with urlopen(req, timeout=timeout) as resp:
@@ -787,7 +808,7 @@ def _score(candidate, meta):
         elif diff > 90:
             score -= 2.5
     for word in NOISE_WORDS:
-        if word in cand_title and word not in title:
+        if word not in title and (word in cand_title or word in cand_user):
             score -= 2
     return score
 
@@ -842,7 +863,7 @@ def fallback_info(url, mode):
                 candidates = _search(kind, query)
             except Exception:
                 continue
-            candidates.sort(key=lambda c: _score(c, meta), reverse=True)
+            candidates.sort(key=lambda c: (_by_artist(c, artist), _score(c, meta)), reverse=True)
             for candidate in candidates[:2]:
                 if _score(candidate, meta) < 2:
                     continue
@@ -864,6 +885,141 @@ def fallback_info(url, mode):
     raise FallbackError("اللينك محمي بـ DRM، وجربت أجيب الأغنية من مصدر تاني ومعرفتش.")
 
 
+def _yt_artist(author):
+    """The channel name without the parts that are not the artist."""
+    artist = (author or "").strip()
+    low = artist.lower()
+    for suffix in (" - topic", " vevo", " official"):
+        if low.endswith(suffix):
+            artist = artist[: -len(suffix)].strip()
+            low = artist.lower()
+    return artist
+
+
+def _noisy(candidate, title):
+    """A cover, remix, karaoke or instrumental upload is not the track asked for."""
+    low_title = _norm(title)
+    for word in NOISE_WORDS:
+        if word in low_title:
+            continue
+        if word in _norm(candidate.get("title")) or word in _norm(candidate.get("uploader")):
+            return True
+    return False
+
+
+def _by_artist(candidate, artist):
+    """The upload has to come from the artist's own channel, not a cover act."""
+    wanted = _norm(artist)
+    if not wanted:
+        return False
+    user = _norm(candidate.get("uploader"))
+    if not user:
+        return False
+    if wanted in user or user in wanted:
+        return True
+    words = [w for w in wanted.split() if len(w) > 2]
+    return bool(words) and all(w in user for w in words)
+
+
+def _leads_with(candidate, title):
+    """The upload is named after this track, not a mash-up that mentions it."""
+    want = _norm(title)
+    got = _norm(candidate.get("title"))
+    if not want or not got:
+        return False
+    return got.startswith(want) or want.startswith(got)
+
+
+def _music_like(title, artist, channel, url):
+    """Whether the link looks like a track, where a title match alone is enough.
+
+    Without the player API there is no length to compare, so the match has to be
+    read off the text: a music channel, or a channel name that repeats the
+    artist part of an "Artist - Song" title.
+    """
+    host = (urlparse(url).hostname or "").lower()
+    if host.startswith("music."):
+        return True
+    low_channel = (channel or "").lower()
+    if low_channel.endswith("vevo") or low_channel.endswith("- topic"):
+        return True
+    head = re.split(r"\s+-\s+", title or "", maxsplit=1)
+    if len(head) == 2:
+        artist_part, channel_part = _norm(head[0]), _norm(artist)
+        if artist_part and channel_part and (artist_part in channel_part or channel_part in artist_part):
+            return True
+    return False
+
+
+def _yt_meta(url):
+    """Title and channel from YouTube's oembed, which is not behind the bot check."""
+    meta = {"title": "", "artist": "", "duration": 0}
+    try:
+        data = json.loads(_http_get("https://www.youtube.com/oembed?url=%s&format=json"
+                                    % quote(url, safe="")))
+    except Exception:
+        return meta
+    meta["title"] = clean_title(data.get("title") or "")
+    meta["channel"] = (data.get("author_name") or "").strip()
+    meta["artist"] = _yt_artist(meta["channel"])
+    return meta
+
+
+def youtube_fallback(url, mode):
+    """The same track from SoundCloud, because YouTube refuses this server.
+
+    YouTube answers the player API for a datacenter IP with LOGIN_REQUIRED
+    ("Sign in to confirm you're not a bot") for every player client, so the
+    video's own audio cannot be fetched from here. Its search and oembed still
+    answer, and SoundCloud carries the same recordings, so the track is
+    identified from the link and taken from there.
+    """
+    meta = _yt_meta(url)
+    title = (meta.get("title") or "").strip()
+    artist = (meta.get("artist") or "").strip()
+    if not title or not artist:
+        raise FallbackError("يوتيوب رافض السيرفر ده، ومعرفتش أطلع اسم الفيديو أو القناة.")
+    music = _music_like(title, artist, meta.get("channel") or "", url)
+    need = 6.0 if music else 8.0
+    queries = []
+    if artist and title:
+        queries.append("%s %s" % (artist, title))
+    if title:
+        queries.append(title)
+    for query in queries[:2]:
+        try:
+            candidates = _search("sc", query)
+        except Exception:
+            continue
+        candidates.sort(key=lambda c: _score(c, meta), reverse=True)
+        for candidate in candidates[:5]:
+            if _score(candidate, meta) < need or _noisy(candidate, title):
+                continue
+            if not _leads_with(candidate, title):
+                continue
+            try:
+                info = resolve(candidate["url"])
+            except Exception:
+                continue
+            if mode == "video" and not _heights(info):
+                continue
+            # the track's own tags can still say cover or instrumental
+            if (_noisy({"title": info.get("title") or "", "uploader": info.get("uploader") or ""}, title)
+                    or _noisy({"title": "", "uploader": info.get("artist") or ""}, title)):
+                continue
+            info = dict(info)
+            info["_source_url"] = candidate["url"]
+            info["_source"] = "soundcloud"
+            if title:
+                info["track"] = title
+            if artist and not info.get("artist"):
+                info["artist"] = artist
+            return info
+    if mode == "video":
+        raise FallbackError("يوتيوب رافض السيرفر ده، ومفيش نسخة فيديو من مصدر تاني. جرب تبويب الصوت.")
+    raise FallbackError("يوتيوب رافض السيرفر ده، وملقيتش الأغنية دي على مصدر تاني.")
+
+
 def source_info(url, mode="audio"):
     """The info to build options from, plus whether it came from another source."""
     key = ("fallback", url, mode)
@@ -879,6 +1035,10 @@ def source_info(url, mode="audio"):
     except Exception as exc:
         if "drm" in str(exc).lower():
             info = fallback_info(url, mode)
+            _CACHE[key] = (time.time(), info)
+            return info, True
+        if is_youtube(url) and _blocked(exc):
+            info = youtube_fallback(url, mode)
             _CACHE[key] = (time.time(), info)
             return info, True
         raise
@@ -994,6 +1154,9 @@ def app(environ, start_response):
         options = build_options(info)
         options["fallback"] = fell_back
         options["url"] = url
+        if options["source"] == "soundcloud" and is_youtube(url):
+            options["note"] = ("YouTube is blocking this server, so the same track "
+                               "comes from SoundCloud.")
         return _json_response(start_response, 200, options)
 
     try:
@@ -1017,5 +1180,7 @@ def app(environ, start_response):
     ]
     if fell_back:
         headers.append(("X-Sound-Fallback", "1"))
+    if info.get("_source"):
+        headers.append(("X-Sound-Source", info["_source"]))
     start_response("200 OK", headers)
     return stream
