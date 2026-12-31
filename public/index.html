@@ -1,13 +1,13 @@
 <!DOCTYPE html>
-<html lang="ar" dir="rtl">
+<html lang="en" dir="ltr">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="theme-color" content="#07070a">
-<title>Sound Grabber</title>
+<title>Snag</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;500;600;700&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
 <style>
   :root{
     --bg:#07070a;
@@ -25,7 +25,7 @@
   html,body{height:100%}
   body{
     margin:0;
-    font-family:"Cairo",-apple-system,BlinkMacSystemFont,"Segoe UI",Tahoma,Arial,sans-serif;
+    font-family:"Inter",-apple-system,BlinkMacSystemFont,"Segoe UI",Arial,sans-serif;
     color:var(--text);
     background:var(--bg);
     display:flex;align-items:center;justify-content:center;
@@ -56,11 +56,11 @@
   .tabs{position:relative;display:grid;grid-template-columns:1fr 1fr;gap:0;
         background:rgba(255,255,255,.045);border:1px solid var(--line);
         border-radius:999px;padding:4px;margin-bottom:16px}
-  .thumb{position:absolute;top:4px;right:4px;width:calc(50% - 4px);height:calc(100% - 8px);
+  .thumb{position:absolute;top:4px;left:4px;width:calc(50% - 4px);height:calc(100% - 8px);
          border-radius:999px;background:#fff;
          transition:transform .32s cubic-bezier(.4,0,.2,1);
          box-shadow:0 6px 18px -8px rgba(0,0,0,.9)}
-  .thumb.video{transform:translateX(-100%)}
+  .thumb.video{transform:translateX(100%)}
   .tabs button{position:relative;z-index:1;background:transparent;border:0;
        padding:11px 0;font:inherit;font-size:14px;font-weight:700;color:var(--muted);
        cursor:pointer;transition:color .22s;border-radius:999px}
@@ -139,18 +139,18 @@
 </head>
 <body>
   <div class="app">
-    <div class="brand"><span class="mark"></span><span>Sound Grabber</span></div>
+    <div class="brand"><span class="mark"></span><span>Snag</span></div>
 
     <div class="card">
       <div class="tabs" role="tablist">
         <span class="thumb" id="thumb"></span>
-        <button type="button" id="tabAudio" class="on" role="tab">صوت</button>
-        <button type="button" id="tabVideo" role="tab">فيديو</button>
+        <button type="button" id="tabAudio" class="on" role="tab">Audio</button>
+        <button type="button" id="tabVideo" role="tab">Video</button>
       </div>
 
       <div class="field">
         <input id="u" type="url" inputmode="url" autocomplete="off" spellcheck="false"
-               placeholder="حط اللينك هنا" required>
+               placeholder="Paste a link" required>
       </div>
 
       <div class="meta" id="meta">
@@ -162,23 +162,23 @@
       </div>
 
       <div class="pane on" id="paneAudio">
-        <button type="button" class="go" id="goAudio" disabled>نزّل الصوت</button>
+        <button type="button" class="go" id="goAudio" disabled>Download Audio</button>
       </div>
 
       <div class="pane" id="paneVideo">
         <div class="chips" id="chips"></div>
         <div class="seg">
-          <button type="button" id="withSound" class="on">بالصوت</button>
-          <button type="button" id="noSound">بدون صوت</button>
+          <button type="button" id="withSound" class="on">With Sound</button>
+          <button type="button" id="noSound">Without Sound</button>
         </div>
-        <button type="button" class="go" id="goVideo" disabled>نزّل الفيديو</button>
+        <button type="button" class="go" id="goVideo" disabled>Download Video</button>
       </div>
 
       <div class="bar" id="bar"><i id="bari"></i></div>
       <div class="status" id="s"></div>
     </div>
 
-    <div class="foot">مفيش حاجة بتتخزن على السيرفر</div>
+    <div class="foot">Nothing is stored on the server.</div>
   </div>
 
 <script>
@@ -209,6 +209,11 @@
     status.textContent = text || '';
     status.className = 'status' + (kind ? ' ' + kind : '');
   }
+  function friendlyError(err) {
+    const message = String(err && err.message || 'Error');
+    return /[\u0600-\u06FF]/.test(message) ? 'Link unavailable. Try another link.' : message;
+  }
+
   function fmtDur(sec) {
     if (!sec) return '';
     const m = Math.floor(sec / 60), s = Math.round(sec % 60);
@@ -244,7 +249,7 @@
     else { thumbImg.style.display = 'none'; }
     const bits = [d.artist, fmtDur(d.duration)].filter(Boolean);
     titleEl.textContent = d.title || '';
-    subEl.textContent = bits.join(' · ') + (d.fallback ? (bits.length ? ' · ' : '') + 'مصدر بديل' : '');
+    subEl.textContent = bits.join(' · ');
     meta.classList.toggle('on', !!(d.title || d.thumbnail));
 
     // video chips
@@ -255,7 +260,7 @@
       const empty = document.createElement('div');
       empty.className = 'chip';
       empty.style.cursor = 'default';
-      empty.innerHTML = '<b>—</b><i>مفيش فيديو</i>';
+      empty.innerHTML = '<b>—</b><i>No video</i>';
       chipsBox.appendChild(empty);
       goVideo.disabled = true;
       return;
@@ -275,7 +280,7 @@
       b.dataset.h = h;
       const size = state.mute ? (o.size_mute || '') : (o.size || '');
       b.innerHTML = '<b></b><i></i>';
-      b.querySelector('b').textContent = o.label.replace('فيديو - ', '');
+      b.querySelector('b').textContent = o.label.replace(/^.*? - /, '');
       b.querySelector('i').textContent = size;
       b.addEventListener('click', () => {
         state.height = h;
@@ -293,7 +298,7 @@
     const mySeq = ++state.seq;
     state.probing = true;
     state.url = url;
-    setStatus('بقرأ اللينك…', 'busy');
+    setStatus('Checking…', 'busy');
     try {
       const res = await fetch('/api/audio', {
         method: 'POST',
@@ -302,7 +307,7 @@
       });
       const body = await res.json().catch(() => ({}));
       if (mySeq !== state.seq) return;
-      if (!res.ok) throw new Error(body.error || ('حصل خطأ (' + res.status + ')'));
+      if (!res.ok) throw new Error(body.error || ('Error (' + res.status + ')'));
       state.cache[url + '|' + tab] = body;
       state.data = body;
       render();
@@ -312,7 +317,7 @@
       state.data = null;
       meta.classList.remove('on');
       render();
-      setStatus(err.message || 'حصل خطأ', 'err');
+      setStatus(friendlyError(err), 'err');
     } finally {
       if (mySeq === state.seq) state.probing = false;
     }
@@ -351,7 +356,7 @@
     input.disabled = true;
     bar.classList.add('on');
     bari.style.width = '3%';
-    setStatus('بجهز الملف…', 'busy');
+    setStatus('Downloading…', 'busy');
     let received = 0;
     try {
       const res = await fetch('/api/audio', {
@@ -360,7 +365,7 @@
         body: JSON.stringify({action: 'download', url: url, mode: mode, option: option, mute: mute})
       });
       if (!res.ok) {
-        let msg = 'حصل خطأ (' + res.status + ')';
+        let msg = 'Error (' + res.status + ')';
         try { const j = await res.json(); if (j && j.error) msg = j.error; } catch (_) {}
         throw new Error(msg);
       }
@@ -378,13 +383,13 @@
           parts.push(value);
           received += value.length;
           bari.style.width = Math.min(97, 3 + received / 500000) + '%';
-          setStatus('بنزّل… ' + (received / 1048576).toFixed(1) + ' ميجا', 'busy');
+          setStatus('Downloading… ' + (received / 1048576).toFixed(1) + ' MB', 'busy');
         }
         blob = new Blob(parts, {type: res.headers.get('Content-Type') || 'application/octet-stream'});
       } else {
         blob = await res.blob();
       }
-      if (!blob.size) throw new Error('الملف رجع فاضي، جرب لينك تاني');
+      if (!blob.size) throw new Error('Empty file. Try another link.');
       bari.style.width = '100%';
       const a = document.createElement('a');
       a.href = URL.createObjectURL(blob);
@@ -393,9 +398,9 @@
       a.click();
       a.remove();
       setTimeout(() => URL.revokeObjectURL(a.href), 60000);
-      setStatus('تم · ' + (blob.size / 1048576).toFixed(1) + ' ميجا', 'ok');
+      setStatus('Done · ' + (blob.size / 1048576).toFixed(1) + ' MB', 'ok');
     } catch (err) {
-      setStatus(err.message || 'حصل خطأ', 'err');
+      setStatus(friendlyError(err), 'err');
     } finally {
       state.busy = false;
       input.disabled = false;
