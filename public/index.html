@@ -227,6 +227,26 @@
   .history-date{margin-left:auto;color:#777783}
   @media(max-width:380px){.history-popup{width:min(290px,calc(100vw - 28px))}.history-list{max-height:210px}}
 
+
+  /* Top-right corner widgets */
+  .corner-widgets{
+    top:max(14px,env(safe-area-inset-top));
+    right:max(14px,env(safe-area-inset-right));
+    bottom:auto;
+    align-items:flex-start
+  }
+  .profile-popup,.history-popup{top:48px;bottom:auto}
+  .history-popup{right:-46px;max-height:min(176px,calc(100vh - 80px))}
+  .history-list{max-height:108px}
+  @media(max-width:1200px){
+    body:has(.history-popup:not([hidden])) .app{
+      transform:translateY(max(30px,calc(360px - 40vh)))
+    }
+  }
+  @media(max-width:380px){
+    .history-popup{width:min(290px,calc(100vw - 28px))}
+    .history-list{max-height:96px}
+  }
 </style>
 </head>
 <body>
