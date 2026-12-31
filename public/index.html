@@ -88,6 +88,7 @@
   }
   select:focus{border-color:var(--accent)}
 
+  .warn{margin-top:9px;font-size:12.5px;color:var(--warn);line-height:1.6;display:none}
   .go{
     width:100%;margin-top:12px;border:0;border-radius:13px;padding:15px;font-size:15px;font-weight:700;
     color:#fff;background:linear-gradient(135deg,var(--accent),var(--accent2));
@@ -145,6 +146,7 @@
           <button type="button" id="mv">فيديو</button>
         </div>
         <select id="q" aria-label="الجودة"></select>
+        <div id="warn" class="warn" style="display:none">الملف ده كبير — لو النت بطيء التنزيل ممكن يتقطع. جرب جودة أقل.</div>
         <button type="button" id="go" class="go">نزّل</button>
         <div id="bar" class="bar"><i id="bari"></i></div>
       </div>
@@ -199,11 +201,19 @@
       opt.textContent = o.label + (o.size ? '  ·  ' + o.size : '');
       sel.appendChild(opt);
     }
+    updateWarn();
     // prefer 720p for video when present
     if (mode === 'video') {
       const idx = list.findIndex(o => o.key === 'v-720');
       sel.selectedIndex = idx >= 0 ? idx : 0;
     }
+    updateWarn();
+  }
+  function updateWarn() {
+    const list = (data && data[mode]) || [];
+    const chosen = list.find(o => o.key === sel.value);
+    const big = chosen && chosen.mb && chosen.mb > 200;
+    $('warn').style.display = big ? 'block' : 'none';
   }
   function setMode(next) {
     if (!data) return;
@@ -275,6 +285,7 @@
     setTimeout(() => probe(input.value.trim()), 60);
   });
 
+  sel.addEventListener('change', updateWarn);
   ma.addEventListener('click', () => setMode('audio'));
   mv.addEventListener('click', () => setMode('video'));
 
