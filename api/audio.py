@@ -424,7 +424,9 @@ def _serve_direct(fmt, info, base, ext, mime):
         return _open_stream(fmt["url"], fmt.get("http_headers")), base + ext, mime
     except Exception:
         tmp = tempfile.mkdtemp(prefix="sg-", dir="/tmp")
-        path = _materialize(info.get("_source_url"), fmt, tmp, "x")
+        sub = os.path.join(tmp, "x")
+        os.makedirs(sub, exist_ok=True)
+        path = _download_with_ytdlp(info.get("_source_url"), fmt.get("format_id") or "best", sub)
         real = os.path.splitext(path)[1].lower() or ext
         return _stream_file(path, tmp), base + real, MIME.get(real, mime)
 
@@ -456,7 +458,10 @@ def _fetch_to_file(fmt, directory, name="part"):
 def _materialize(src_url, fmt, directory, name):
     """Put one format's bytes on disk, however that format has to be fetched."""
     if _is_direct(fmt) and not fmt.get("fragments"):
-        return _fetch_to_file(fmt, directory, name)
+        try:
+            return _fetch_to_file(fmt, directory, name)
+        except Exception:
+            pass  # the CDN refused a plain client; yt-dlp impersonates one
     sub = os.path.join(directory, name)
     os.makedirs(sub, exist_ok=True)
     return _download_with_ytdlp(src_url, fmt.get("format_id") or "best", sub)
