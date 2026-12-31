@@ -421,8 +421,7 @@
     status.className = 'status' + (kind ? ' ' + kind : '');
   }
   function friendlyError(err) {
-    const message = String(err && err.message || 'Error');
-    return /[\u0600-\u06FF]/.test(message) ? 'Link unavailable. Try another link.' : message;
+    return String(err && err.message || 'Error');
   }
 
   function fmtDur(sec) {
@@ -522,7 +521,7 @@
       state.cache[url + '|' + tab] = body;
       state.data = body;
       render();
-      setStatus('');
+      setStatus(body.note || '', body.note ? 'ok' : '');
     } catch (err) {
       if (mySeq !== state.seq) return;
       state.data = null;
