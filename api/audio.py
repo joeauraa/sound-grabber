@@ -1,24 +1,34 @@
-"""Sound Grabber API - Vercel Python function.
+"""Sound Grabber API - audio or video from any link, streamed from the source.
 
-POST /api/audio  {"url": "https://..."}  ->  audio file download.
+One WSGI app behind /api/audio:
 
-Pulls the audio-only stream yt-dlp finds (TikTok serves a plain m4a, YouTube
-serves m4a/webm), so no ffmpeg transcode is needed: the file is renamed from the
-video's own metadata and streamed back.
+  POST {"action":"formats","url":...}
+       -> JSON: title, artist, duration, thumbnail and the options that really
+          exist for that link (audio bitrates, video heights), best first.
 
-DRM protected services (Spotify, Apple Music, Tidal, Deezer, Amazon Music,
-Anghami) refuse by design: for those links the track is identified from the
-link itself and the same song is downloaded from SoundCloud instead.
+  POST {"action":"download","url":...,"mode":"audio"|"video","option":"a-high"}
+       -> the file itself, streamed.
+
+  GET  /api/health
+  GET  /api/audio?selftest=BYTES   -> BYTES of zeros, to measure the size ceiling.
+
+Why the response is streamed with no Content-Length: Vercel caps a buffered
+function response at 4.5 MB but not a streamed one, so a video only works when
+the bytes leave the function as they arrive. Nothing is buffered in memory.
+
+DRM services (Spotify, Apple Music, Tidal, Deezer, Amazon Music, Anghami) are
+refused by design: the track is identified from the link and the same track is
+taken from SoundCloud/YouTube instead, in whichever mode was asked for.
 """
 
 import json
 import os
 import re
 import shutil
+import subprocess
 import tempfile
 import time
 import unicodedata
-from http.server import BaseHTTPRequestHandler
 from urllib.parse import quote, urlparse
 from urllib.request import Request, urlopen
 
@@ -26,17 +36,19 @@ import yt_dlp
 from yt_dlp.networking.impersonate import ImpersonateTarget
 
 MAX_BODY = 64 * 1024
-# Vercel caps a function response at 4.5 MB, so keep the file under it.
-MAX_AUDIO_BYTES = 4_400_000
+CHUNK = 256 * 1024
+CACHE_TTL = 300
 MIME = {
     ".m4a": "audio/mp4",
-    ".mp4": "audio/mp4",
+    ".mp4": "video/mp4",
     ".mp3": "audio/mpeg",
     ".opus": "audio/ogg",
     ".ogg": "audio/ogg",
-    ".webm": "audio/webm",
+    ".webm": "video/webm",
     ".aac": "audio/aac",
     ".wav": "audio/wav",
+    ".mov": "video/quicktime",
+    ".mkv": "video/x-matroska",
 }
 BAD = re.compile(r'[\\/:*?"<>|\x00-\x1f\x7f]+')
 NOISE = re.compile(
@@ -44,8 +56,6 @@ NOISE = re.compile(
     r"hd|hq|mv|m/v|4k|8k|explicit|clean|performance)[^\)\]]*?)[\)\]]",
     re.I,
 )
-
-# Services that only serve DRM protected audio: yt-dlp cannot and will not grab them.
 DRM_HOSTS = (
     "spotify.com",
     "music.apple.com",
@@ -62,18 +72,21 @@ JSON_STR = r'((?:[^"\\]|\\.)*)'
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
 
+_CACHE = {}
+
+
+# --------------------------------------------------------------- text helpers
 
 def sanitize(name):
     name = unicodedata.normalize("NFKC", name or "")
     name = BAD.sub(" ", name)
     name = re.sub(r"\s+", " ", name).strip(" .-_")
-    return name[:110].strip() or "audio"
+    return name[:110].strip() or "media"
 
 
 def clean_title(title):
-    """Drop the (Official Video) / [Lyrics] clutter YouTube titles carry."""
     title = NOISE.sub(" ", title or "")
-    title = re.sub(r"\s+", " ", title).strip(" -–—|")
+    title = re.sub(r"\s+", " ", title).strip(" -\u2013\u2014|")
     return title
 
 
@@ -92,32 +105,44 @@ def build_name(info):
     elif track:
         base = track
     else:
-        base = artist or "audio"
+        base = artist or "media"
     return sanitize(base)
 
 
-def friendly_error(exc):
-    msg = str(exc) or exc.__class__.__name__
-    low = msg.lower()
-    if "drm" in low:
-        return "اللينك محمي بـ DRM، وجربت أجيب الأغنية من مصدر تاني ومعرفتش."
-    if "unsupported url" in low:
-        return "اللينك مش مدعوم. حط لينك تيك توك أو يوتيوب أو أغنية."
-    if "private" in low:
-        return "الفيديو ده خاص، مش هينفع أنزله."
-    if "too big" in low:
-        return "الأغنية أكبر من الحد المسموح على السيرفر (4.5 ميجا). جرب مقطع أقصر."
-    if "unavailable" in low or "not available" in low:
-        return "الفيديو مش متاح (ممكن يكون اتحذف أو محجوب على السيرفر)."
-    if "login" in low or "cookies" in low or "sign in" in low or "bot" in low:
-        return "الموقع رفض الطلب من السيرفر (بيطلب تسجيل دخول)."
-    if "timed out" in low or "timeout" in low:
-        return "التنزيل خد وقت أطول من المسموح."
-    return "حصل خطأ أثناء التنزيل: %s" % msg[:280]
+# --------------------------------------------------------------------- ffmpeg
 
+def _ffmpeg():
+    """Path to a usable ffmpeg, or None. Without it only ready-made streams work."""
+    if _ffmpeg.path is not None:
+        return _ffmpeg.path or None
+    _ffmpeg.path = ""
+    for candidate in (_imageio_ffmpeg(), shutil.which("ffmpeg")):
+        if not candidate:
+            continue
+        try:
+            out = subprocess.run([candidate, "-version"], capture_output=True, timeout=15)
+            if out.returncode == 0:
+                _ffmpeg.path = candidate
+                break
+        except Exception:
+            continue
+    return _ffmpeg.path or None
+
+
+_ffmpeg.path = None
+
+
+def _imageio_ffmpeg():
+    try:
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return None
+
+
+# ------------------------------------------------------------------ yt-dlp io
 
 def _ydl(opts):
-    """Build a YoutubeDL, dropping browser impersonation when it is unavailable."""
     try:
         return yt_dlp.YoutubeDL(opts)
     except Exception:
@@ -128,65 +153,394 @@ def _ydl(opts):
         return yt_dlp.YoutubeDL(opts)
 
 
-def _download(url, fmt):
-    tmp = tempfile.mkdtemp(prefix="sg-", dir="/tmp")
+def _base_opts():
     opts = {
         "quiet": True,
         "no_warnings": True,
         "noprogress": True,
         "noplaylist": True,
         "cachedir": False,
-        "retries": 2,
         "socket_timeout": 20,
-        "outtmpl": os.path.join(tmp, "%(id)s.%(ext)s"),
-        "format": fmt,
+        "retries": 2,
     }
     try:
         opts["impersonate"] = ImpersonateTarget.from_str("chrome")
     except Exception:
         pass
+    return opts
 
+
+def resolve(url):
+    """Extract (and cache) the link's metadata and its real format list."""
+    hit = _CACHE.get(url)
+    if hit and time.time() - hit[0] < CACHE_TTL:
+        return hit[1]
+    opts = _base_opts()
+    opts["skip_download"] = True
+    with _ydl(opts) as ydl:
+        info = ydl.extract_info(url, download=False)
+    if info.get("entries"):
+        info = list(info["entries"])[0]
+    if not info:
+        raise RuntimeError("no media found at that link")
+    info["_source_url"] = url
+    _CACHE[url] = (time.time(), info)
+    if len(_CACHE) > 40:
+        oldest = min(_CACHE, key=lambda k: _CACHE[k][0])
+        _CACHE.pop(oldest, None)
+    return info
+
+
+def _size(fmt):
+    return fmt.get("filesize") or fmt.get("filesize_approx") or 0
+
+
+def _is_direct(fmt):
+    return (fmt.get("protocol") or "").startswith("http")
+
+
+def _height(fmt):
+    return int(fmt.get("height") or 0)
+
+
+def _formats(info):
+    formats = info.get("formats") or []
+    if not formats and info.get("url"):
+        formats = [info]
+    return [f for f in formats if f.get("url") or f.get("fragments")]
+
+
+def _audio_only(info):
+    return [f for f in _formats(info)
+            if f.get("acodec") not in (None, "none") and f.get("vcodec") in (None, "none")]
+
+
+def _muxed(info):
+    return [f for f in _formats(info)
+            if f.get("acodec") not in (None, "none") and f.get("vcodec") not in (None, "none")]
+
+
+def _video_only(info):
+    return [f for f in _formats(info)
+            if f.get("vcodec") not in (None, "none") and f.get("acodec") in (None, "none")]
+
+
+def _rank_audio(fmt):
+    """Prefer m4a (plays everywhere), then bitrate."""
+    ext_rank = {"m4a": 3, "mp4": 2, "webm": 1}.get(fmt.get("ext"), 0)
+    return (1 if _is_direct(fmt) else 0, ext_rank, fmt.get("abr") or fmt.get("tbr") or 0)
+
+
+def _best_audio(info):
+    pool = [f for f in _audio_only(info) if _is_direct(f)] or _audio_only(info)
+    if not pool:
+        return None
+    return max(pool, key=_rank_audio)
+
+
+def _worst_audio(info):
+    pool = [f for f in _audio_only(info) if _is_direct(f)] or _audio_only(info)
+    if not pool:
+        return None
+    return min(pool, key=_rank_audio)
+
+
+def _codec_rank(codec):
+    """H.264 plays everywhere, then VP9, then AV1."""
+    if codec.startswith("avc1"):
+        return 3
+    if codec.startswith(("vp9", "vp09", "vp0")):
+        return 2
+    if codec.startswith("av01"):
+        return 1
+    return 0
+
+
+def _best_video_at(info, height):
+    pool = [f for f in _video_only(info) if _height(f) == height]
+    if not pool:
+        return None
+    def rank(f):
+        codec = (f.get("vcodec") or "")
+        return (1 if _is_direct(f) else 0,
+                _codec_rank(codec),
+                1 if f.get("ext") == "mp4" else 0,
+                f.get("tbr") or 0)
+    return max(pool, key=rank)
+
+
+def _muxed_at(info, height):
+    pool = [f for f in _muxed(info) if _height(f) == height]
+    if not pool:
+        return None
+    return max(pool, key=lambda f: (1 if _is_direct(f) else 0, f.get("tbr") or 0))
+
+
+def _heights(info):
+    heights = {_height(f) for f in _video_only(info)} | {_height(f) for f in _muxed(info)}
+    return sorted([h for h in heights if h >= 100], reverse=True)
+
+
+# ------------------------------------------------------------------- options
+
+def _fmt_size(num):
+    if not num:
+        return None
+    if num >= 1_000_000_000:
+        return "%.1f GB" % (num / 1e9)
+    return "%.0f MB" % (num / 1e6) if num >= 1_000_000 else "%.0f KB" % (num / 1e3)
+
+
+def build_options(info):
+    """The choices that genuinely exist for this link, best first."""
+    audio = []
+    ffmpeg_ok = bool(_ffmpeg())
+    best_a = _best_audio(info)
+    low_a = _worst_audio(info)
+    can_extract = ffmpeg_ok and bool(_muxed(info))
+    if best_a or can_extract:
+        bitrate = (best_a or {}).get("abr") or (best_a or {}).get("tbr") or 0
+        audio.append({
+            "key": "a-high",
+            "label": "صوت - أعلى جودة" + (" (%d kbps)" % round(bitrate) if bitrate else ""),
+            "ext": "m4a",
+            "size": _fmt_size(_size(best_a)) if best_a else None,
+        })
+        if low_a and _size(low_a) and _size(best_a) and _size(low_a) < _size(best_a) * 0.8:
+            audio.append({
+                "key": "a-low",
+                "label": "صوت - حجم أصغر (%d kbps)" % round(low_a.get("abr") or low_a.get("tbr") or 0),
+                "ext": "m4a",
+                "size": _fmt_size(_size(low_a)),
+            })
+        if ffmpeg_ok:
+            audio.append({"key": "a-mp3", "label": "صوت - MP3 192", "ext": "mp3", "size": None})
+
+    video = []
+    best_a_size = _size(best_a) if best_a else 0
+    for height in _heights(info)[:8]:
+        muxed = _muxed_at(info, height)
+        source = muxed or _best_video_at(info, height)
+        if not source:
+            continue
+        if not muxed and not ffmpeg_ok:
+            continue
+        size = _size(source) + (0 if muxed else best_a_size)
+        video.append({
+            "key": "v-%d" % height,
+            "label": "فيديو - %dp" % height,
+            "ext": "mp4",
+            "size": _fmt_size(size) if size else None,
+        })
+
+    return {
+        "title": clean_title(info.get("title") or ""),
+        "artist": (info.get("artist") or info.get("uploader") or info.get("channel") or ""),
+        "duration": info.get("duration") or 0,
+        "thumbnail": info.get("thumbnail") or "",
+        "audio": audio,
+        "video": video,
+        "ffmpeg": ffmpeg_ok,
+    }
+
+
+# ------------------------------------------------------------------ downloads
+
+RANGE_WINDOW = 10 * 1024 * 1024
+
+
+def _iter_ranged(url, headers):
+    """Read a remote stream in 10 MB range windows.
+
+    YouTube throttles a plain sequential GET of its CDN to a few tens of KB/s;
+    asking for ranges at a time keeps the same download at tens of MB/s.
+    """
+    base = dict(headers or {})
+    base.setdefault("User-Agent", UA)
+    start = 0
+    while True:
+        head = dict(base)
+        head["Range"] = "bytes=%d-%d" % (start, start + RANGE_WINDOW - 1)
+        with urlopen(Request(url, headers=head), timeout=45) as resp:
+            partial = getattr(resp, "status", 200) == 206
+            got = 0
+            while True:
+                data = resp.read(CHUNK)
+                if not data:
+                    break
+                got += len(data)
+                yield data
+        if not partial or got < RANGE_WINDOW:
+            return
+        start += got
+
+
+def _stream_url(url, headers):
+    for chunk in _iter_ranged(url, headers):
+        yield chunk
+
+
+def _stream_file(path, cleanup=None):
+    try:
+        with open(path, "rb") as handle:
+            while True:
+                data = handle.read(CHUNK)
+                if not data:
+                    break
+                yield data
+    finally:
+        if cleanup:
+            shutil.rmtree(cleanup, ignore_errors=True)
+
+
+def _fetch_to_file(fmt, directory, name="part"):
+    """Download one format's bytes to a temp file and return the path."""
+    target = os.path.join(directory, name + "." + (fmt.get("ext") or "bin"))
+    with open(target, "wb") as out:
+        for chunk in _iter_ranged(fmt["url"], fmt.get("http_headers")):
+            out.write(chunk)
+    if os.path.getsize(target) == 0:
+        raise RuntimeError("the source returned no bytes")
+    return target
+
+
+def _materialize(src_url, fmt, directory, name):
+    """Put one format's bytes on disk, however that format has to be fetched."""
+    if _is_direct(fmt) and not fmt.get("fragments"):
+        return _fetch_to_file(fmt, directory, name)
+    sub = os.path.join(directory, name)
+    os.makedirs(sub, exist_ok=True)
+    return _download_with_ytdlp(src_url, fmt.get("format_id") or "best", sub)
+
+
+def _download_with_ytdlp(url, fmt_id, directory):
+    opts = _base_opts()
+    opts.update({
+        "format": fmt_id,
+        "outtmpl": os.path.join(directory, "file.%(ext)s"),
+    })
     with _ydl(opts) as ydl:
         info = ydl.extract_info(url, download=True)
         if info.get("entries"):
             info = list(info["entries"])[0]
-        path = None
         try:
-            candidate = ydl.prepare_filename(info)
-            if os.path.exists(candidate):
-                path = candidate
+            path = ydl.prepare_filename(info)
         except Exception:
             path = None
-        if path is None:
-            files = [os.path.join(tmp, f) for f in os.listdir(tmp)
-                     if not f.endswith((".part", ".ytdl"))]
-            files = [f for f in files if os.path.isfile(f)]
-            if files:
-                path = max(files, key=os.path.getsize)
-
-    if not path or not os.path.exists(path) or os.path.getsize(path) == 0:
-        shutil.rmtree(tmp, ignore_errors=True)
+    if path and os.path.exists(path):
+        return path
+    files = [os.path.join(directory, f) for f in os.listdir(directory)
+             if not f.endswith((".part", ".ytdl"))]
+    files = [f for f in files if os.path.isfile(f)]
+    if not files:
         raise RuntimeError("the download produced no file")
-    return path, info
+    return max(files, key=os.path.getsize)
 
 
-def _read_audio(url, fmt="bestaudio[ext=m4a]/bestaudio/best"):
-    """Download and return (bytes, extension, info), enforcing the size cap."""
-    path, info = _download(url, fmt)
-    try:
-        if os.path.getsize(path) > MAX_AUDIO_BYTES:
-            # Too heavy for the response limit: take the lightest audio stream.
-            shutil.rmtree(os.path.dirname(path), ignore_errors=True)
-            path, info = _download(url, "worstaudio[ext=m4a]/worstaudio/best")
-        size = os.path.getsize(path)
-        if size > MAX_AUDIO_BYTES:
-            raise RuntimeError("file too big for this server: %.1f MB" % (size / 1e6))
-        ext = os.path.splitext(path)[1].lower()
-        with open(path, "rb") as fh:
-            data = fh.read()
-        return data, ext, info
-    finally:
-        shutil.rmtree(os.path.dirname(path), ignore_errors=True)
+def _run_ffmpeg(args, timeout=45):
+    binary = _ffmpeg()
+    if not binary:
+        raise RuntimeError("ffmpeg is not available on this server")
+    proc = subprocess.run([binary, "-y", "-hide_banner", "-loglevel", "error"] + args,
+                          capture_output=True, timeout=timeout)
+    if proc.returncode != 0:
+        raise RuntimeError("ffmpeg failed: %s" % (proc.stderr or b"")[:200])
+
+
+def _grab_stream(info, mode, option):
+    """Return (generator, filename, mimetype). Raises on anything impossible."""
+    ffmpeg_ok = bool(_ffmpeg())
+    base = build_name(info)
+
+    if mode == "audio":
+        audio = _best_audio(info) if option != "a-low" else _worst_audio(info)
+        if audio and option != "a-mp3":
+            ext = "." + (audio.get("ext") or "m4a")
+            if ext == ".mp4":
+                ext = ".m4a"
+            mime = MIME.get(ext, "audio/mp4")
+            if _is_direct(audio) and not audio.get("fragments"):
+                return _stream_url(audio["url"], audio.get("http_headers")), base + ext, mime
+            tmp = tempfile.mkdtemp(prefix="sg-", dir="/tmp")
+            path = _materialize(info.get("_source_url"), audio, tmp, "a")
+            return _stream_file(path, tmp), base + ext, mime
+
+        if not ffmpeg_ok:
+            raise RuntimeError("no audio-only stream for this link")
+
+        tmp = tempfile.mkdtemp(prefix="sg-", dir="/tmp")
+        source = audio
+        if not source:
+            heights = _heights(info)
+            source = _muxed_at(info, heights[0]) if heights else None
+        if not source:
+            source = max(_muxed(info), key=lambda f: f.get("tbr") or 0) if _muxed(info) else None
+        if not source:
+            shutil.rmtree(tmp, ignore_errors=True)
+            raise RuntimeError("no audio stream for this link")
+        if option == "a-mp3":
+            src = _materialize(info.get("_source_url"), source, tmp, "src")
+            out = os.path.join(tmp, "out.mp3")
+            _run_ffmpeg(["-i", src, "-vn", "-c:a", "libmp3lame", "-b:a", "192k", out])
+            return _stream_file(out, tmp), base + ".mp3", "audio/mpeg"
+        # extract the audio track of a muxed source into m4a
+        src = _materialize(info.get("_source_url"), source, tmp, "src")
+        out = os.path.join(tmp, "out.m4a")
+        try:
+            _run_ffmpeg(["-i", src, "-vn", "-c:a", "copy", out])
+        except Exception:
+            _run_ffmpeg(["-i", src, "-vn", "-c:a", "aac", "-b:a", "160k", out])
+        return _stream_file(out, tmp), base + ".m4a", "audio/mp4"
+
+    # video
+    height = 0
+    match = re.match(r"v-(\d+)", option or "")
+    if match:
+        height = int(match.group(1))
+    muxed = _muxed_at(info, height) if height else None
+    if muxed:
+        if _is_direct(muxed) and not muxed.get("fragments"):
+            return (_stream_url(muxed["url"], muxed.get("http_headers")),
+                    base + "-%dp.mp4" % height, "video/mp4")
+        tmp = tempfile.mkdtemp(prefix="sg-", dir="/tmp")
+        path = _materialize(info.get("_source_url"), muxed, tmp, "v")
+        ext = os.path.splitext(path)[1] or ".mp4"
+        return _stream_file(path, tmp), base + "-%dp%s" % (height, ext), MIME.get(ext, "video/mp4")
+
+    video = _best_video_at(info, height) if height else None
+    if not video:
+        pool = _muxed(info)
+        if pool:
+            best = max(pool, key=lambda f: (1 if _is_direct(f) else 0,
+                                            f.get("height") or 0, f.get("tbr") or 0))
+            if _is_direct(best) and not best.get("fragments"):
+                return (_stream_url(best["url"], best.get("http_headers")),
+                        base + ".mp4", "video/mp4")
+            tmp = tempfile.mkdtemp(prefix="sg-", dir="/tmp")
+            path = _materialize(info.get("_source_url"), best, tmp, "v")
+            ext = os.path.splitext(path)[1] or ".mp4"
+            return _stream_file(path, tmp), base + ext, MIME.get(ext, "video/mp4")
+        raise RuntimeError("no video stream for this link")
+
+    if not ffmpeg_ok:
+        raise RuntimeError("this quality needs merging, which this server cannot do")
+
+    audio = _best_audio(info)
+    tmp = tempfile.mkdtemp(prefix="sg-", dir="/tmp")
+    vpath = _materialize(info.get("_source_url"), video, tmp, "v")
+    apath = _materialize(info.get("_source_url"), audio, tmp, "a") if audio else None
+    ext = ".mp4" if (video.get("ext") == "mp4") else "." + (video.get("ext") or "mp4")
+    out = os.path.join(tmp, "out" + ext)
+    args = ["-i", vpath]
+    if apath:
+        args += ["-i", apath]
+    args += ["-c", "copy"]
+    if ext == ".mp4":
+        args += ["-movflags", "+faststart"]
+    args += [out]
+    _run_ffmpeg(args)
+    mime = MIME.get(ext, "video/mp4")
+    return _stream_file(out, tmp), base + "-%dp%s" % (height, ext), mime
 
 
 # ------------------------------------------------------- DRM fallback sources
@@ -215,7 +569,6 @@ def _http_get(url, timeout=15):
 
 
 def _spotify_meta(url):
-    """Title, artist and duration straight from the public embed page."""
     meta = {"title": "", "artist": "", "duration": 0}
     match = SPOTIFY_TRACK.search(url)
     if not match:
@@ -247,14 +600,12 @@ def _spotify_meta(url):
 
 
 def _clean_artist(artist):
-    """Trim the service name a page title carries: 'Queen - Apple Music' -> 'Queen'."""
     artist = re.split(r"\s+[-\u2013\u2014]\s+", artist or "")[0]
     artist = re.sub(r"\s+on\s+Apple\s+Music$", "", artist, flags=re.I)
     return artist.strip()
 
 
 def _generic_meta(url):
-    """Best effort title/artist from any other DRM service's page title."""
     meta = {"title": "", "artist": "", "duration": 0}
     try:
         page = _http_get(url)
@@ -325,7 +676,6 @@ def _score(candidate, meta):
                 score += 4.0 * hits / len(words)
     duration = candidate.get("duration") or 0
     target = meta.get("duration") or 0
-    # A short clip or preview is not the song when the real track is long.
     if duration and duration < 45 and (not target or target > 90):
         score -= 3
     if duration and target:
@@ -346,23 +696,10 @@ SEARCH_SOURCES = (("sc", "soundcloud"), ("yt", "youtube"))
 
 
 def _search(kind, query, limit=6):
-    """Search SoundCloud or YouTube through yt-dlp and return plain candidates."""
-    opts = {
-        "quiet": True,
-        "no_warnings": True,
-        "noplaylist": True,
-        "cachedir": False,
-        "socket_timeout": 15,
-        "skip_download": True,
-        # One unplayable hit must not kill the whole search.
-        "ignoreerrors": True,
-    }
+    opts = _base_opts()
+    opts.update({"skip_download": True, "ignoreerrors": True, "socket_timeout": 15})
     if kind == "yt":
         opts["extract_flat"] = "in_playlist"
-    try:
-        opts["impersonate"] = ImpersonateTarget.from_str("chrome")
-    except Exception:
-        pass
     prefix = "scsearch" if kind == "sc" else "ytsearch"
     with _ydl(opts) as ydl:
         info = ydl.extract_info("%s%d:%s" % (prefix, limit, query), download=False)
@@ -382,8 +719,8 @@ def _search(kind, query, limit=6):
     return found
 
 
-def fallback_grab(url):
-    """Identify the DRM protected track and download it from another source."""
+def fallback_info(url, mode):
+    """Identify a DRM protected track and return the other source's info dict."""
     meta = resolve_track(url)
     title = (meta.get("title") or "").strip()
     artist = (meta.get("artist") or "").strip()
@@ -396,102 +733,187 @@ def fallback_grab(url):
     if title:
         queries.append(title)
 
-    deadline = time.time() + 42
-    tried = set()
-    last_error = None
+    deadline = time.time() + 40
     for query in queries[:2]:
-        for kind, label in SEARCH_SOURCES:
+        for kind, _label in SEARCH_SOURCES:
             if time.time() > deadline:
                 break
             try:
                 candidates = _search(kind, query)
-            except Exception as exc:
-                last_error = exc
+            except Exception:
                 continue
             candidates.sort(key=lambda c: _score(c, meta), reverse=True)
             for candidate in candidates[:2]:
-                link = candidate["url"]
-                if link in tried or _score(candidate, meta) < 2:
+                if _score(candidate, meta) < 2:
                     continue
-                tried.add(link)
                 try:
-                    data, ext, info = _read_audio(link)
-                except Exception as exc:
-                    last_error = exc
+                    info = resolve(candidate["url"])
+                except Exception:
                     continue
-                if title and artist:
-                    name = sanitize("%s - %s" % (artist, title))
-                else:
-                    name = sanitize(title or artist)
-                return (data, name + ext, MIME.get(ext, "application/octet-stream"),
-                        label, meta)
-    if last_error is not None and "drm" in str(last_error).lower():
-        raise last_error
+                if mode == "video" and not _heights(info):
+                    continue
+                info = dict(info)
+                info["_source_url"] = candidate["url"]
+                info.setdefault("artist", artist)
+                if artist and not info.get("artist"):
+                    info["artist"] = artist
+                if title:
+                    info["track"] = title
+                    info["title"] = title
+                return info
     raise FallbackError("اللينك محمي بـ DRM، وجربت أجيب الأغنية من مصدر تاني ومعرفتش.")
 
 
-def grab(url):
-    """Download the audio for url. Returns (bytes, filename, mimetype, source, meta)."""
+def source_info(url, mode="audio"):
+    """The info to build options from, plus whether it came from another source."""
+    key = ("fallback", url, mode)
+    hit = _CACHE.get(key)
+    if hit and time.time() - hit[0] < CACHE_TTL:
+        return hit[1], True
     if is_drm_url(url):
-        return fallback_grab(url)
+        info = fallback_info(url, mode)
+        _CACHE[key] = (time.time(), info)
+        return info, True
     try:
-        data, ext, info = _read_audio(url)
+        return resolve(url), False
     except Exception as exc:
         if "drm" in str(exc).lower():
-            return fallback_grab(url)
+            info = fallback_info(url, mode)
+            _CACHE[key] = (time.time(), info)
+            return info, True
         raise
-    return data, build_name(info) + ext, MIME.get(ext, "application/octet-stream"), "", info
 
 
-class handler(BaseHTTPRequestHandler):
-    def _send(self, code, body, ctype, extra=None):
-        self.send_response(code)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        for key, value in (extra or {}).items():
-            self.send_header(key, value)
-        self.end_headers()
-        self.wfile.write(body)
+# ---------------------------------------------------------------------- errors
 
-    def _error(self, code, message):
-        self._send(code, json.dumps({"error": message}, ensure_ascii=False).encode("utf-8"),
-                   "application/json; charset=utf-8")
+def friendly_error(exc):
+    msg = str(exc) or exc.__class__.__name__
+    low = msg.lower()
+    if "drm" in low:
+        return "اللينك محمي بـ DRM، وجربت أجيب الأغنية من مصدر تاني ومعرفتش."
+    if "unsupported url" in low:
+        return "اللينك مش مدعوم. حط لينك فيديو أو أغنية."
+    if "private" in low:
+        return "الفيديو ده خاص، مش هينفع أنزله."
+    if "unavailable" in low or "not available" in low:
+        return "الفيديو مش متاح (ممكن يكون اتحذف أو محجوب على السيرفر)."
+    if "login" in low or "cookies" in low or "sign in" in low or "bot" in low:
+        return "الموقع رفض الطلب من السيرفر (بيطلب تسجيل دخول)."
+    if "timed out" in low or "timeout" in low:
+        return "التنزيل خد وقت أطول من المسموح. جرب جودة أقل."
+    return "حصل خطأ أثناء التنزيل: %s" % msg[:280]
 
-    def do_GET(self):
-        if self.path.split("?")[0] == "/api/health":
-            return self._send(200, b"ok", "text/plain; charset=utf-8")
-        return self._send(404, b"not found", "text/plain; charset=utf-8")
 
-    def do_POST(self):
+# ------------------------------------------------------------------------ WSGI
+
+def _json_response(start_response, code, payload):
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    start_response("%d %s" % (code, "OK" if code == 200 else "Bad Request"), [
+        ("Content-Type", "application/json; charset=utf-8"),
+        ("Content-Length", str(len(body))),
+        ("Cache-Control", "no-store"),
+    ])
+    return [body]
+
+
+def _text(start_response, code, text, ctype="text/plain; charset=utf-8"):
+    body = text.encode("utf-8")
+    start_response("%d %s" % (code, "OK"), [
+        ("Content-Type", ctype),
+        ("Content-Length", str(len(body))),
+        ("Cache-Control", "no-store"),
+    ])
+    return [body]
+
+
+def _selftest(start_response, size):
+    """Stream `size` zero bytes: measures the real response ceiling."""
+    size = max(1, min(size, 400 * 1000 * 1000))
+
+    def body():
+        block = b"\0" * CHUNK
+        left = size
+        while left > 0:
+            piece = block if left >= CHUNK else block[:left]
+            left -= len(piece)
+            yield piece
+
+    start_response("200 OK", [
+        ("Content-Type", "application/octet-stream"),
+        ("Cache-Control", "no-store"),
+        ("X-Selftest-Bytes", str(size)),
+    ])
+    return body()
+
+
+def app(environ, start_response):
+    path = environ.get("PATH_INFO", "/")
+    method = environ.get("REQUEST_METHOD", "GET").upper()
+
+    if path == "/api/health":
+        return _text(start_response, 200, "ok")
+
+    if path not in ("/api/audio", "/api/media"):
+        return _text(start_response, 404, "not found")
+
+    if method == "GET":
+        query = environ.get("QUERY_STRING", "")
+        match = re.search(r"selftest=(\d+)", query)
+        if match:
+            return _selftest(start_response, int(match.group(1)))
+        return _text(start_response, 405, "use POST")
+
+    try:
+        length = int(environ.get("CONTENT_LENGTH") or 0)
+    except ValueError:
+        length = 0
+    if length <= 0 or length > MAX_BODY:
+        return _json_response(start_response, 400, {"error": "طلب غير صالح"})
+    try:
+        payload = json.loads(environ["wsgi.input"].read(length) or b"{}")
+        url = str(payload.get("url") or "").strip()
+    except Exception:
+        return _json_response(start_response, 400, {"error": "طلب غير صالح"})
+    if not url.lower().startswith(("http://", "https://")):
+        return _json_response(start_response, 400, {"error": "حط لينك كامل يبدأ بـ http"})
+
+    action = str(payload.get("action") or "download").lower()
+    mode = str(payload.get("mode") or "audio").lower()
+    if mode not in ("audio", "video"):
+        mode = "audio"
+    option = str(payload.get("option") or "").strip()
+
+    if action == "formats":
         try:
-            length = int(self.headers.get("Content-Length") or 0)
-        except ValueError:
-            length = 0
-        if length <= 0 or length > MAX_BODY:
-            return self._error(400, "طلب غير صالح")
-        try:
-            payload = json.loads(self.rfile.read(length) or b"{}")
-            url = str(payload.get("url") or "").strip()
-        except Exception:
-            return self._error(400, "طلب غير صالح")
-        if not url.lower().startswith(("http://", "https://")):
-            return self._error(400, "حط لينك كامل يبدأ بـ http")
-
-        try:
-            data, filename, mime, source, meta = grab(url)
+            info, fell_back = source_info(url, mode)
         except FallbackError as exc:
-            return self._error(400, str(exc))
+            return _json_response(start_response, 400, {"error": str(exc)})
         except Exception as exc:
-            return self._error(400, friendly_error(exc))
+            return _json_response(start_response, 400, {"error": friendly_error(exc)})
+        options = build_options(info)
+        options["fallback"] = fell_back
+        options["url"] = url
+        return _json_response(start_response, 200, options)
 
-        ascii_name = re.sub(r"[^A-Za-z0-9._-]+", "_", filename) or "audio.m4a"
-        extra = {
-            "Content-Disposition": "attachment; filename=\"%s\"; filename*=UTF-8''%s"
-                                   % (ascii_name, quote(filename)),
-        }
-        if source:
-            extra["X-Sound-Fallback"] = source
-            extra["X-Sound-Title"] = quote(meta.get("title") or "")
-            extra["X-Sound-Artist"] = quote(meta.get("artist") or "")
-        self._send(200, data, mime, extra)
+    try:
+        info, fell_back = source_info(url, mode)
+        if not option:
+            option = "a-high" if mode == "audio" else ("v-%d" % _heights(info)[0] if _heights(info) else "")
+        stream, filename, mime = _grab_stream(info, mode, option)
+    except FallbackError as exc:
+        return _json_response(start_response, 400, {"error": str(exc)})
+    except Exception as exc:
+        return _json_response(start_response, 400, {"error": friendly_error(exc)})
+
+    ascii_name = re.sub(r"[^A-Za-z0-9._-]+", "_", filename) or "media"
+    headers = [
+        ("Content-Type", mime),
+        ("Content-Disposition", "attachment; filename=\"%s\"; filename*=UTF-8''%s"
+                                % (ascii_name, quote(filename))),
+        ("Cache-Control", "no-store"),
+        ("X-Accel-Buffering", "no"),
+    ]
+    if fell_back:
+        headers.append(("X-Sound-Fallback", "1"))
+    start_response("200 OK", headers)
+    return stream
