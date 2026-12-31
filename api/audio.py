@@ -413,6 +413,22 @@ def _iter_ranged(url, headers):
     return _iter_response(_open_ranged(url, base, 0), url, base, 0)
 
 
+def _serve_direct(fmt, info, base, ext, mime):
+    """Stream the format straight from its CDN, or via yt-dlp if that is refused.
+
+    TikTok's CDN answers 403 to a plain HTTPS client whatever the headers say
+    (it wants a browser TLS fingerprint), and yt-dlp with impersonation is what
+    gets past it. So a refusal falls back to yt-dlp's own downloader.
+    """
+    try:
+        return _open_stream(fmt["url"], fmt.get("http_headers")), base + ext, mime
+    except Exception:
+        tmp = tempfile.mkdtemp(prefix="sg-", dir="/tmp")
+        path = _materialize(info.get("_source_url"), fmt, tmp, "x")
+        real = os.path.splitext(path)[1].lower() or ext
+        return _stream_file(path, tmp), base + real, MIME.get(real, mime)
+
+
 def _stream_file(path, cleanup=None):
     try:
         with open(path, "rb") as handle:
@@ -493,7 +509,7 @@ def _grab_stream(info, mode, option):
                 ext = ".m4a"
             mime = MIME.get(ext, "audio/mp4")
             if _is_direct(audio) and not audio.get("fragments"):
-                return _open_stream(audio["url"], audio.get("http_headers")), base + ext, mime
+                return _serve_direct(audio, info, base, ext, mime)
             tmp = tempfile.mkdtemp(prefix="sg-", dir="/tmp")
             path = _materialize(info.get("_source_url"), audio, tmp, "a")
             return _stream_file(path, tmp), base + ext, mime
@@ -533,8 +549,7 @@ def _grab_stream(info, mode, option):
     muxed = _muxed_at(info, height) if height else None
     if muxed:
         if _is_direct(muxed) and not muxed.get("fragments"):
-            return (_open_stream(muxed["url"], muxed.get("http_headers")),
-                    base + "-%dp.mp4" % height, "video/mp4")
+            return _serve_direct(muxed, info, base + "-%dp" % height, ".mp4", "video/mp4")
         tmp = tempfile.mkdtemp(prefix="sg-", dir="/tmp")
         path = _materialize(info.get("_source_url"), muxed, tmp, "v")
         ext = os.path.splitext(path)[1] or ".mp4"
@@ -547,8 +562,7 @@ def _grab_stream(info, mode, option):
             best = max(pool, key=lambda f: (1 if _is_direct(f) else 0,
                                             f.get("height") or 0, f.get("tbr") or 0))
             if _is_direct(best) and not best.get("fragments"):
-                return (_open_stream(best["url"], best.get("http_headers")),
-                        base + ".mp4", "video/mp4")
+                return _serve_direct(best, info, base, ".mp4", "video/mp4")
             tmp = tempfile.mkdtemp(prefix="sg-", dir="/tmp")
             path = _materialize(info.get("_source_url"), best, tmp, "v")
             ext = os.path.splitext(path)[1] or ".mp4"
