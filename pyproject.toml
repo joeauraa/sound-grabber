@@ -6,7 +6,6 @@ dependencies = [
   "yt-dlp>=2026.1.1",
   "curl_cffi==0.16.0",
   "imageio-ffmpeg==0.6.0",
-  "bgutil-ytdlp-pot-provider==2.0.2",
 ]
 
 [tool.vercel]
