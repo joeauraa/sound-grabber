@@ -682,6 +682,32 @@ def _blocked(exc):
     return any(marker in low for marker in BLOCKED)
 
 
+SAVEFROM = "https://savefrom.net/"
+
+
+def savefrom_link(url):
+    """SaveFrom's documented prefill: the video URL goes straight after the host."""
+    return SAVEFROM + url
+
+
+def handoff_payload(url):
+    """YouTube refuses this server's address, so the visitor's browser does it.
+
+    SaveFrom resolves the video on its own side and hands the file to the
+    visitor, whose address YouTube has not blocked.
+    """
+    try:
+        meta = _yt_meta(url)
+    except Exception:
+        meta = {}
+    return {
+        "handoff": savefrom_link(url),
+        "title": (meta.get("title") or "").strip(),
+        "note": "YouTube downloads open on SaveFrom and run in your browser.",
+        "url": url,
+    }
+
+
 def _http_get(url, timeout=15):
     req = Request(url, headers={"User-Agent": UA, "Accept-Language": "en-US,en;q=0.9"})
     with urlopen(req, timeout=timeout) as resp:
@@ -1143,6 +1169,9 @@ def app(environ, start_response):
         mode = "audio"
     option = str(payload.get("option") or "").strip()
     mute = bool(payload.get("mute")) and mode == "video"
+
+    if is_youtube(url):
+        return _json_response(start_response, 200, handoff_payload(url))
 
     if action == "formats":
         try:
