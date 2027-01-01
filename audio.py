@@ -1259,3 +1259,5 @@ def app(environ, start_response):
         headers.append(("X-Sound-Source", info["_source"]))
     start_response("200 OK", headers)
     return stream
+
+# YouTube cookies come from the YT_COOKIES secret, never from the repo.
