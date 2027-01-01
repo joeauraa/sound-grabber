@@ -1191,7 +1191,18 @@ def _probe(start_response, environ, blob):
                 item["final_url"] = str(resp.url)
                 item["ctype"] = resp.headers.get("content-type", "")
                 item["length"] = len(body)
-                item["head"] = body.decode("utf-8", "replace")[:3000]
+                text = body.decode("utf-8", "replace")
+                if step.get("full") and len(text) <= 400000:
+                    item["body"] = text
+                elif step.get("regex"):
+                    try:
+                        hits = re.findall(str(step["regex"]), text)[:30]
+                        item["hits"] = [h if isinstance(h, str) else " | ".join(h) for h in hits]
+                    except Exception as exc:
+                        item["hits"] = ["regex error: %s" % exc]
+                    item["head"] = text[:1000]
+                else:
+                    item["head"] = text[:3000]
         except Exception as exc:
             item["error"] = "%s: %s" % (type(exc).__name__, exc)
         item["ms"] = int((time.time() - t0) * 1000)
