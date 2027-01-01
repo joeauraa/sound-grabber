@@ -1114,6 +1114,91 @@ def _text(start_response, code, text, ctype="text/plain; charset=utf-8"):
     return [body]
 
 
+PROBE_HOSTS = ("savefrom.net", "googlevideo.com", "ipify.org", "youtube.com",
+               "ytimg.com", "ggpht.com", "googleusercontent.com")
+
+
+def _probe_host_ok(url):
+    try:
+        host = (urlparse(url).hostname or "").lower()
+    except Exception:
+        return False
+    return any(host == h or host.endswith("." + h) for h in PROBE_HOSTS)
+
+
+def _probe(start_response, environ, blob):
+    """Temporary diagnostic: replay a few requests from this deployment."""
+    import base64
+    try:
+        spec = json.loads(base64.urlsafe_b64decode(blob + "=" * (-len(blob) % 4)).decode("utf-8"))
+    except Exception as exc:
+        return _json_response(start_response, 400, {"error": "bad spec: %s" % exc})
+    from curl_cffi import requests as creq
+    ua = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+          "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+    out = {"region": environ.get("HTTP_X_VERCEL_ID", ""), "steps": []}
+    try:
+        r = creq.get("https://api.ipify.org?format=json", timeout=10, impersonate="chrome")
+        out["egress_ip"] = r.text.strip()
+    except Exception as exc:
+        out["egress_ip"] = "error: %s" % exc
+    for step in (spec.get("steps") or [])[:6]:
+        target = str(step.get("url") or step.get("download") or "")
+        item = {"id": step.get("id") or "", "url": target}
+        t0 = time.time()
+        if not _probe_host_ok(target):
+            item["error"] = "host not allowed"
+            out["steps"].append(item)
+            continue
+        try:
+            if step.get("download"):
+                headers = {"User-Agent": ua, "Accept": "*/*", "Accept-Language": "en-US,en;q=0.9"}
+                headers.update({str(k): str(v) for k, v in (step.get("headers") or {}).items()})
+                resp = creq.get(target, timeout=45, impersonate="chrome", headers=headers,
+                                allow_redirects=True, stream=True)
+                item["status"] = resp.status_code
+                item["final_url"] = str(resp.url)
+                item["ctype"] = resp.headers.get("content-type", "")
+                limit = int(step.get("max") or 4 * 1024 * 1024)
+                n = 0
+                head = b""
+                for chunk in resp.iter_content(65536):
+                    if not chunk:
+                        continue
+                    if not head:
+                        head = chunk[:64]
+                    n += len(chunk)
+                    if n >= limit:
+                        break
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+                item["bytes"] = n
+                item["head_hex"] = head.hex()
+                item["head_ascii"] = "".join(chr(b) if 32 <= b < 127 else "." for b in head)
+            else:
+                method = str(step.get("method") or "GET").upper()
+                headers = {"User-Agent": ua, "Accept-Language": "en-US,en;q=0.9"}
+                headers.update({str(k): str(v) for k, v in (step.get("headers") or {}).items()})
+                kwargs = {"timeout": 30, "impersonate": "chrome", "headers": headers,
+                          "allow_redirects": bool(step.get("follow", True))}
+                if method == "POST" and step.get("form"):
+                    kwargs["data"] = {str(k): str(v) for k, v in step["form"].items()}
+                resp = creq.request(method, target, **kwargs)
+                body = resp.content
+                item["status"] = resp.status_code
+                item["final_url"] = str(resp.url)
+                item["ctype"] = resp.headers.get("content-type", "")
+                item["length"] = len(body)
+                item["head"] = body.decode("utf-8", "replace")[:3000]
+        except Exception as exc:
+            item["error"] = "%s: %s" % (type(exc).__name__, exc)
+        item["ms"] = int((time.time() - t0) * 1000)
+        out["steps"].append(item)
+    return _json_response(start_response, 200, out)
+
+
 def _selftest(start_response, size):
     """Stream `size` zero bytes: measures the real response ceiling."""
     size = max(1, min(size, 400 * 1000 * 1000))
@@ -1146,6 +1231,9 @@ def app(environ, start_response):
 
     if method == "GET":
         query = environ.get("QUERY_STRING", "")
+        probe_match = re.search(r"probe=([A-Za-z0-9_\-]+)", query)
+        if probe_match:
+            return _probe(start_response, environ, probe_match.group(1))
         match = re.search(r"selftest=(\d+)", query)
         if match:
             return _selftest(start_response, int(match.group(1)))
