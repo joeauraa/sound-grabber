@@ -483,6 +483,12 @@
         subEl.textContent = 'YouTube · SaveFrom';
         meta.classList.add('on');
       }
+      if (state.handoff.thumbnail) {
+        thumbImg.src = state.handoff.thumbnail;
+        thumbImg.style.display = '';
+      } else {
+        thumbImg.style.display = 'none';
+      }
       chipsBox.innerHTML = '';
       goAudio.disabled = true;
       goVideo.disabled = true;
