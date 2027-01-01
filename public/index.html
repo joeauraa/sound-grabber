@@ -126,6 +126,17 @@
 
   .status{margin-top:12px;font-size:12.5px;line-height:1.6;color:var(--dim);
           min-height:18px;text-align:center}
+
+  /* YouTube hand-off: the file is downloaded by SaveFrom in the visitor's browser */
+  .handoff{margin-top:14px;padding:14px;border:1px solid var(--line);border-radius:16px;
+           background:rgba(255,255,255,.035)}
+  .handoff-note{margin:0 0 12px;font-size:12.5px;line-height:1.6;color:var(--muted)}
+  .handoff-link{display:block;text-align:center;padding:13px 16px;border-radius:13px;
+                background:var(--accent);color:#fff;text-decoration:none;
+                font-weight:700;font-size:14px}
+  .handoff-link:active{transform:scale(.993)}
+  .handoff-url{margin-top:10px;font-size:10.5px;line-height:1.5;color:var(--dim);
+               word-break:break-all;user-select:all}
   .status.ok{color:var(--ok)}
   .status.err{color:var(--err)}
   .status.busy{color:var(--muted)}
@@ -281,6 +292,12 @@
         </div>
       </div>
 
+      <div class="handoff" id="handoff" hidden>
+        <p class="handoff-note" id="handoffNote"></p>
+        <a class="handoff-link" id="handoffLink" href="#" target="_blank" rel="noopener noreferrer">Open in SaveFrom</a>
+        <div class="handoff-url" id="handoffUrl"></div>
+      </div>
+
       <div class="pane on" id="paneAudio">
         <button type="button" class="go" id="goAudio" disabled>Download Audio</button>
       </div>
@@ -335,6 +352,8 @@
   const goAudio = $('goAudio'), goVideo = $('goVideo');
   const status = $('s'), bar = $('bar'), bari = $('bari');
   const meta = $('meta'), thumbImg = $('thumbImg'), titleEl = $('title'), subEl = $('sub');
+  const handoff = $('handoff'), handoffNote = $('handoffNote'),
+        handoffLink = $('handoffLink'), handoffUrl = $('handoffUrl');
   const cornerWidgets = $('cornerWidgets');
   const profileTrigger = $('profileTrigger'), profilePopup = $('profilePopup');
   const historyTrigger = $('historyTrigger'), historyPopup = $('historyPopup');
@@ -408,6 +427,7 @@
     tab: 'audio',
     url: '',
     data: null,          // formats response for the current tab
+    handoff: null,       // set when the link is handled by SaveFrom instead
     cache: {},           // url|tab -> formats
     height: null,
     mute: false,
@@ -429,6 +449,12 @@
     const m = Math.floor(sec / 60), s = Math.round(sec % 60);
     return m + ':' + String(s).padStart(2, '0');
   }
+  function applyData(body) {
+    state.data = body;
+    state.handoff = body && body.handoff ? body : null;
+    render();
+  }
+
   function setTab(next) {
     if (state.tab === next) return;
     state.tab = next;
@@ -440,12 +466,28 @@
     setStatus('');
     if (!state.url) { state.data = null; render(); return; }
     const key = state.url + '|' + next;
-    if (state.cache[key]) { state.data = state.cache[key]; render(); }
+    if (state.cache[key]) { applyData(state.cache[key]); }
     else probe(state.url, next);
   }
 
   function render() {
     const d = state.data;
+    handoff.hidden = !state.handoff;
+    if (state.handoff) {
+      handoffNote.textContent = state.handoff.note ||
+        'YouTube downloads open on SaveFrom and run in your browser.';
+      handoffLink.href = state.handoff.handoff;
+      handoffUrl.textContent = state.handoff.handoff;
+      if (state.handoff.title) {
+        titleEl.textContent = state.handoff.title;
+        subEl.textContent = 'YouTube · SaveFrom';
+        meta.classList.add('on');
+      }
+      chipsBox.innerHTML = '';
+      goAudio.disabled = true;
+      goVideo.disabled = true;
+      return;
+    }
     const audioReady = !!(d && (d.audio || []).length);
     const video = (d && d.video) || [];
     goAudio.disabled = state.busy || !audioReady;
@@ -519,12 +561,12 @@
       if (mySeq !== state.seq) return;
       if (!res.ok) throw new Error(body.error || ('Error (' + res.status + ')'));
       state.cache[url + '|' + tab] = body;
-      state.data = body;
-      render();
-      setStatus(body.note || '', body.note ? 'ok' : '');
+      applyData(body);
+      setStatus(body.handoff ? '' : (body.note || ''), body.note ? 'ok' : '');
     } catch (err) {
       if (mySeq !== state.seq) return;
       state.data = null;
+      state.handoff = null;
       meta.classList.remove('on');
       render();
       setStatus(friendlyError(err), 'err');
@@ -538,7 +580,7 @@
     const url = input.value.trim();
     clearTimeout(timer);
     if (!/^https?:\/\//i.test(url)) {
-      state.url = ''; state.data = null;
+      state.url = ''; state.data = null; state.handoff = null;
       meta.classList.remove('on');
       render(); setStatus('');
       return;
@@ -557,6 +599,10 @@
 
   async function download(mode) {
     if (state.busy) return;
+    if (state.handoff) {
+      window.open(state.handoff.handoff, '_blank', 'noopener');
+      return;
+    }
     const url = state.url || input.value.trim();
     if (!url) return;
     const option = mode === 'audio' ? 'a-high' : ('v-' + state.height);
