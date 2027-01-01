@@ -29,7 +29,7 @@ import subprocess
 import tempfile
 import time
 import unicodedata
-from urllib.parse import quote, urlparse
+from urllib.parse import quote, unquote, urlparse
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -1173,6 +1173,24 @@ def _selftest(start_response, size):
 def app(environ, start_response):
     path = environ.get("PATH_INFO", "/")
     method = environ.get("REQUEST_METHOD", "GET").upper()
+
+
+    if path == "/api/potdiag":
+        qs = environ.get("QUERY_STRING", "")
+        m = re.search(r"(?:^|&)u=([^&]+)", qs)
+        target = unquote(m.group(1)) if m else "https://www.youtube.com/watch?v=aqz-KE-bpKQ"
+        base = os.environ.get("POT_BASE") or "https://wow-pendant-senior-approx.trycloudflare.com"
+        opts = _base_opts()
+        opts["skip_download"] = True
+        opts["extractor_args"] = {"youtube": {"getpot_bgutil_baseurl": [base]}}
+        try:
+            with _ydl(opts) as ydl:
+                info = ydl.extract_info(target, download=False)
+            out = {"ok": True, "title": info.get("title"), "formats": len(info.get("formats") or []),
+                   "base": base}
+        except Exception as exc:
+            out = {"ok": False, "error": str(exc)[:400], "base": base}
+        return _json_response(start_response, 200, out)
 
     if path == "/api/health":
         return _text(start_response, 200, "ok")
