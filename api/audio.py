@@ -164,6 +164,9 @@ def _base_opts():
         "socket_timeout": 20,
         "retries": 2,
     }
+    jar = yt_cookie_file()
+    if jar:
+        opts["cookiefile"] = jar
     try:
         opts["impersonate"] = ImpersonateTarget.from_str("chrome")
     except Exception:
@@ -682,6 +685,39 @@ def _blocked(exc):
     return any(marker in low for marker in BLOCKED)
 
 
+COOKIE_ENV = "YT_COOKIES"
+_COOKIE_PATH = "/tmp/yt-cookies.txt"
+
+
+def yt_cookie_file():
+    """The YouTube cookie jar, written from the YT_COOKIES secret at run time.
+
+    Nothing is kept in the repo: the jar exists only in this function's /tmp,
+    and it is rewritten whenever the secret changes.
+    """
+    raw = (os.environ.get(COOKIE_ENV) or "").strip()
+    if not raw:
+        return None
+    try:
+        if raw.startswith("b64:"):
+            import base64
+            raw = base64.b64decode(raw[4:]).decode("utf-8")
+        if not raw.endswith("\n"):
+            raw += "\n"
+        try:
+            with open(_COOKIE_PATH, "r", encoding="utf-8") as fh:
+                same = fh.read() == raw
+        except Exception:
+            same = False
+        if not same:
+            with open(_COOKIE_PATH, "w", encoding="utf-8") as fh:
+                fh.write(raw)
+            os.chmod(_COOKIE_PATH, 0o600)
+        return _COOKIE_PATH
+    except Exception:
+        return None
+
+
 SAVEFROM = "https://savefrom.net/"
 
 
@@ -1065,7 +1101,7 @@ def source_info(url, mode="audio"):
             info = fallback_info(url, mode)
             _CACHE[key] = (time.time(), info)
             return info, True
-        if is_youtube(url) and _blocked(exc):
+        if is_youtube(url) and _blocked(exc) and not yt_cookie_file():
             info = youtube_fallback(url, mode)
             _CACHE[key] = (time.time(), info)
             return info, True
@@ -1172,15 +1208,19 @@ def app(environ, start_response):
     option = str(payload.get("option") or "").strip()
     mute = bool(payload.get("mute")) and mode == "video"
 
-    if is_youtube(url):
+    if is_youtube(url) and not yt_cookie_file():
         return _json_response(start_response, 200, handoff_payload(url))
 
     if action == "formats":
         try:
             info, fell_back = source_info(url, mode)
         except FallbackError as exc:
+            if is_youtube(url):
+                return _json_response(start_response, 200, handoff_payload(url))
             return _json_response(start_response, 400, {"error": str(exc)})
         except Exception as exc:
+            if is_youtube(url) and _blocked(exc):
+                return _json_response(start_response, 200, handoff_payload(url))
             return _json_response(start_response, 400, {"error": friendly_error(exc)})
         options = build_options(info)
         options["fallback"] = fell_back
@@ -1196,8 +1236,12 @@ def app(environ, start_response):
             option = "a-high" if mode == "audio" else ("v-%d" % _heights(info)[0] if _heights(info) else "")
         stream, filename, mime = _grab_stream(info, mode, option, mute)
     except FallbackError as exc:
+        if is_youtube(url):
+            return _json_response(start_response, 200, handoff_payload(url))
         return _json_response(start_response, 400, {"error": str(exc)})
     except Exception as exc:
+        if is_youtube(url) and _blocked(exc):
+            return _json_response(start_response, 200, handoff_payload(url))
         return _json_response(start_response, 400, {"error": friendly_error(exc)})
 
     ascii_name = re.sub(r"[^A-Za-z0-9._-]+", "_", filename)
@@ -1215,3 +1259,5 @@ def app(environ, start_response):
         headers.append(("X-Sound-Source", info["_source"]))
     start_response("200 OK", headers)
     return stream
+
+# YouTube cookies come from the YT_COOKIES secret, never from the repo.
