@@ -703,6 +703,7 @@ def handoff_payload(url):
     return {
         "handoff": savefrom_link(url),
         "title": (meta.get("title") or "").strip(),
+        "thumbnail": (meta.get("thumbnail") or "").strip(),
         "note": "YouTube downloads open on SaveFrom and run in your browser.",
         "url": url,
     }
@@ -988,6 +989,7 @@ def _yt_meta(url):
     meta["title"] = clean_title(data.get("title") or "")
     meta["channel"] = (data.get("author_name") or "").strip()
     meta["artist"] = _yt_artist(meta["channel"])
+    meta["thumbnail"] = (data.get("thumbnail_url") or "").strip()
     return meta
 
 
