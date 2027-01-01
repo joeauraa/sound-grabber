@@ -1183,13 +1183,39 @@ def app(environ, start_response):
         opts = _base_opts()
         opts["skip_download"] = True
         opts["extractor_args"] = {"youtube": {"getpot_bgutil_baseurl": [base]}}
+        opts["verbose"] = True
+        import logging as _logging
+        class _Cap(_logging.Handler):
+            def __init__(self):
+                _logging.Handler.__init__(self)
+                self.lines = []
+            def emit(self, record):
+                try:
+                    self.lines.append(self.format(record))
+                except Exception:
+                    pass
+        cap = _Cap()
+        cap.setFormatter(_logging.Formatter("%(name)s: %(message)s"))
+        _logging.getLogger().addHandler(cap)
+        _logging.getLogger().setLevel(_logging.DEBUG)
+        import yt_dlp as _yd
+        extra = {"version": getattr(_yd.version, "__version__", "?"), "base": base}
+        try:
+            import importlib.util as _ilu
+            extra["plugin_pkg"] = bool(_ilu.find_spec("yt_dlp_plugins"))
+            extra["pot_pkg"] = bool(_ilu.find_spec("bgutil_ytdlp_pot_provider"))
+        except Exception:
+            pass
         try:
             with _ydl(opts) as ydl:
                 info = ydl.extract_info(target, download=False)
-            out = {"ok": True, "title": info.get("title"), "formats": len(info.get("formats") or []),
-                   "base": base}
+            out = {"ok": True, "title": info.get("title"), "formats": len(info.get("formats") or [])}
         except Exception as exc:
-            out = {"ok": False, "error": str(exc)[:400], "base": base}
+            out = {"ok": False, "error": str(exc)[:300]}
+        _logging.getLogger().removeHandler(cap)
+        out.update(extra)
+        out["log"] = [l for l in cap.lines if ("pot" in l.lower() or "plugin" in l.lower() or "visitor" in l.lower())][:25]
+        out["logtail"] = cap.lines[-12:]
         return _json_response(start_response, 200, out)
 
     if path == "/api/health":
