@@ -1219,7 +1219,7 @@ def app(environ, start_response):
                 return _json_response(start_response, 200, handoff_payload(url))
             return _json_response(start_response, 400, {"error": str(exc)})
         except Exception as exc:
-            if is_youtube(url) and _blocked(exc):
+            if is_youtube(url):
                 return _json_response(start_response, 200, handoff_payload(url))
             return _json_response(start_response, 400, {"error": friendly_error(exc)})
         options = build_options(info)
@@ -1240,7 +1240,7 @@ def app(environ, start_response):
             return _json_response(start_response, 200, handoff_payload(url))
         return _json_response(start_response, 400, {"error": str(exc)})
     except Exception as exc:
-        if is_youtube(url) and _blocked(exc):
+        if is_youtube(url):
             return _json_response(start_response, 200, handoff_payload(url))
         return _json_response(start_response, 400, {"error": friendly_error(exc)})
 
