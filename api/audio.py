@@ -148,6 +148,10 @@ def _imageio_ffmpeg():
 # cookies at all, so the download must use the same settings that resolved it.
 _COOKIELESS = []
 
+# Set once the jar has failed for YouTube on this instance: a jar without a real
+# YouTube session makes every extraction fail, so stop paying for it per link.
+_JAR_BROKEN = []
+
 
 def _ydl(opts):
     try:
@@ -485,7 +489,8 @@ def _materialize(src_url, fmt, directory, name):
 
 
 def _download_with_ytdlp(url, fmt_id, directory):
-    opts = _base_opts(use_cookies=(url not in _COOKIELESS))
+    cookieless = url in _COOKIELESS or (is_youtube(url) and _JAR_BROKEN)
+    opts = _base_opts(use_cookies=not cookieless)
     opts.update({
         "format": fmt_id,
         "outtmpl": os.path.join(directory, "file.%(ext)s"),
@@ -1101,12 +1106,14 @@ def source_info(url, mode="audio"):
         _CACHE[key] = (time.time(), info)
         return info, True
     try:
-        return resolve(url), False
+        return resolve(url, use_cookies=not (is_youtube(url) and _JAR_BROKEN)), False
     except Exception as exc:
         if is_youtube(url) and yt_cookie_file():
             try:
                 info = resolve(url, use_cookies=False)
                 info["_cookieless"] = True
+                if not _JAR_BROKEN:
+                    _JAR_BROKEN.append(url)
                 if url not in _COOKIELESS:
                     _COOKIELESS.append(url)
                     del _COOKIELESS[:-40]
@@ -1187,28 +1194,6 @@ def _selftest(start_response, size):
     return body()
 
 
-def yt_diag(url):
-    """What YouTube says to this function, with and without the cookie jar."""
-    out = {"yt_dlp": yt_dlp.version.__version__, "cookiejar": bool(yt_cookie_file()),
-           "attempts": []}
-    for use in (True, False):
-        rec = {"cookies": use}
-        started = time.time()
-        _CACHE.pop(url, None)
-        try:
-            info = resolve(url, use_cookies=use)
-            rec["ok"] = True
-            rec["title"] = (info.get("title") or "")[:120]
-            rec["duration"] = info.get("duration")
-            rec["formats"] = len(info.get("formats") or [])
-        except Exception as exc:
-            rec["ok"] = False
-            rec["error"] = str(exc)[:400]
-        rec["seconds"] = round(time.time() - started, 1)
-        out["attempts"].append(rec)
-    return out
-
-
 def app(environ, start_response):
     path = environ.get("PATH_INFO", "/")
     method = environ.get("REQUEST_METHOD", "GET").upper()
@@ -1250,9 +1235,6 @@ def app(environ, start_response):
 
     if is_youtube(url) and not yt_cookie_file():
         return _json_response(start_response, 200, handoff_payload(url))
-
-    if action == "ytdiag":
-        return _json_response(start_response, 200, yt_diag(url))
 
     if action == "formats":
         try:
