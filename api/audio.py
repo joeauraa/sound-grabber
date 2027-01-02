@@ -143,6 +143,12 @@ def _imageio_ffmpeg():
 
 # ------------------------------------------------------------------ yt-dlp io
 
+# Links that only resolved once the cookie jar was dropped. A cookie jar that
+# does not carry a real YouTube session can make extraction worse than no
+# cookies at all, so the download must use the same settings that resolved it.
+_COOKIELESS = []
+
+
 def _ydl(opts):
     try:
         return yt_dlp.YoutubeDL(opts)
@@ -154,7 +160,7 @@ def _ydl(opts):
         return yt_dlp.YoutubeDL(opts)
 
 
-def _base_opts():
+def _base_opts(use_cookies=True):
     opts = {
         "quiet": True,
         "no_warnings": True,
@@ -164,7 +170,7 @@ def _base_opts():
         "socket_timeout": 20,
         "retries": 2,
     }
-    jar = yt_cookie_file()
+    jar = yt_cookie_file() if use_cookies else None
     if jar:
         opts["cookiefile"] = jar
     try:
@@ -174,12 +180,12 @@ def _base_opts():
     return opts
 
 
-def resolve(url):
+def resolve(url, use_cookies=True):
     """Extract (and cache) the link's metadata and its real format list."""
     hit = _CACHE.get(url)
     if hit and time.time() - hit[0] < CACHE_TTL:
         return hit[1]
-    opts = _base_opts()
+    opts = _base_opts(use_cookies)
     opts["skip_download"] = True
     with _ydl(opts) as ydl:
         info = ydl.extract_info(url, download=False)
@@ -479,7 +485,7 @@ def _materialize(src_url, fmt, directory, name):
 
 
 def _download_with_ytdlp(url, fmt_id, directory):
-    opts = _base_opts()
+    opts = _base_opts(use_cookies=(url not in _COOKIELESS))
     opts.update({
         "format": fmt_id,
         "outtmpl": os.path.join(directory, "file.%(ext)s"),
@@ -1097,6 +1103,17 @@ def source_info(url, mode="audio"):
     try:
         return resolve(url), False
     except Exception as exc:
+        if is_youtube(url) and yt_cookie_file():
+            try:
+                info = resolve(url, use_cookies=False)
+                info["_cookieless"] = True
+                if url not in _COOKIELESS:
+                    _COOKIELESS.append(url)
+                    del _COOKIELESS[:-40]
+                _CACHE[key] = (time.time(), info)
+                return info, False
+            except Exception:
+                pass
         if "drm" in str(exc).lower():
             info = fallback_info(url, mode)
             _CACHE[key] = (time.time(), info)
@@ -1170,6 +1187,28 @@ def _selftest(start_response, size):
     return body()
 
 
+def yt_diag(url):
+    """What YouTube says to this function, with and without the cookie jar."""
+    out = {"yt_dlp": yt_dlp.version.__version__, "cookiejar": bool(yt_cookie_file()),
+           "attempts": []}
+    for use in (True, False):
+        rec = {"cookies": use}
+        started = time.time()
+        _CACHE.pop(url, None)
+        try:
+            info = resolve(url, use_cookies=use)
+            rec["ok"] = True
+            rec["title"] = (info.get("title") or "")[:120]
+            rec["duration"] = info.get("duration")
+            rec["formats"] = len(info.get("formats") or [])
+        except Exception as exc:
+            rec["ok"] = False
+            rec["error"] = str(exc)[:400]
+        rec["seconds"] = round(time.time() - started, 1)
+        out["attempts"].append(rec)
+    return out
+
+
 def app(environ, start_response):
     path = environ.get("PATH_INFO", "/")
     method = environ.get("REQUEST_METHOD", "GET").upper()
@@ -1211,6 +1250,9 @@ def app(environ, start_response):
 
     if is_youtube(url) and not yt_cookie_file():
         return _json_response(start_response, 200, handoff_payload(url))
+
+    if action == "ytdiag":
+        return _json_response(start_response, 200, yt_diag(url))
 
     if action == "formats":
         try:
